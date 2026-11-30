@@ -1,69 +1,100 @@
-# Docs for the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
-# More GitHub Actions for Azure: https://github.com/Azure/actions
-
-name: Build and deploy Node.js app to Azure Web App - aistandup-api
+name: Inspect Azure API startup
 
 on:
-  push:
-    branches:
-      - 'main'
   workflow_dispatch:
 
 jobs:
-  build-and-deploy:
+  inspect-startup:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Node.js version
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20.x'
-
-      - name: Install pnpm
-        run: npm install -g pnpm@9.15.0
-
-      - name: Install dependencies & build API
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter=api exec prisma generate
-          pnpm run build --filter=api
+      - name: Report startup error categories from Azure App Service
         env:
-          DATABASE_URL: "postgresql://placeholder:placeholder@localhost:5432/db"
-          DATABASE_URL_UNPOOLED: "postgresql://placeholder:placeholder@localhost:5432/db"
-
-      - name: Package API with locked production dependencies
+          AZURE_PUBLISH_PROFILE: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_365281AFAB5C4B7195D3A0BA8941C9C3 }}
+        shell: bash
         run: |
-          # pnpm 9 deploy resolves dependencies without the workspace lockfile.
-          pnpm exec turbo prune api --docker --out-dir=azure-pruned
-          pnpm --dir azure-pruned/json install --prod --frozen-lockfile
-          cp -R packages/shared/dist azure-pruned/json/packages/shared/
+          python3 - <<'PY'
+          import base64
+          from collections import Counter, deque
+          import io
+          import os
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as xml
+          import zipfile
 
-          mkdir -p deploy-prod/node_modules
-          cp -R apps/api/package.json apps/api/dist apps/api/prisma deploy-prod/
-          cp -rL azure-pruned/json/node_modules/. deploy-prod/node_modules/
-          api_modules=azure-pruned/json/apps/api/node_modules
-          if [ -d "$api_modules" ]; then
-            cp -rL "$api_modules/." deploy-prod/node_modules/
-          fi
+          host = 'aistandup-api-h6eacjcebdc3grav.scm.eastasia-01.azurewebsites.net'
+          root = xml.fromstring(os.environ['AZURE_PUBLISH_PROFILE'])
+          profile = next((item for item in root.iter('publishProfile')
+              if urllib.parse.urlsplit('//' + item.get('publishUrl', '')).hostname == host), None)
+          if profile is None:
+              raise SystemExit('No matching App Service publishing profile')
 
-          cd deploy-prod
-          node node_modules/prisma/build/index.js generate --schema=prisma/schema.prisma
-          test -f dist/main.js || test -f dist/src/main.js
-          node -e "require('@ai-standup/shared'); require('@prisma/client')"
-        env:
-          HUSKY: '0'
-          DATABASE_URL: "postgresql://placeholder:placeholder@localhost:5432/db"
-          DATABASE_URL_UNPOOLED: "postgresql://placeholder:placeholder@localhost:5432/db"
+          credentials = base64.b64encode(
+              (profile.attrib['userName'] + ':' + profile.attrib['userPWD']).encode()
+          ).decode()
 
-      - name: 'Deploy to Azure Web App'
-        id: deploy-to-webapp
-        uses: azure/webapps-deploy@v3
-        with:
-          app-name: 'aistandup-api'
-          slot-name: 'Production'
-          package: ./deploy-prod
-          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_365281AFAB5C4B7195D3A0BA8941C9C3 }}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          request = urllib.request.Request(
+              'https://' + host + '/api/logs/docker/zip',
+              headers={'Authorization': 'Basic ' + credentials},
+          )
+          try:
+              with urllib.request.build_opener(NoRedirect).open(request, timeout=35) as response:
+                  archive = response.read(25 * 1024 * 1024 + 1)
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f'App Service container log API returned HTTP {error.code}')
+          except OSError:
+              raise SystemExit('Unable to reach the App Service container log API')
+          if len(archive) > 25 * 1024 * 1024:
+              raise SystemExit('Container log archive exceeded the diagnostic size limit')
+
+          categories = {
+              'Prisma: database is unreachable': r"P1001|can't reach database server",
+              'Prisma: database authentication failed': r'P1000|authentication failed against database',
+              'Prisma: database connection timed out': r'P1002|P2024',
+              'Prisma: database schema does not match': r'P2021|P2022',
+              'Prisma: query engine is missing or incompatible': r'could not locate the query engine|query engine library .* could not be loaded',
+              'Required environment variables missing': r'missing required environment variables|environment variable not found',
+              'JWT secret rejected at startup': r'JWT_SECRET.{0,60}(must|at least|weak|required)',
+              'Node: module failed to resolve': r'Cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND',
+              'Node: incompatible module format': r'ERR_REQUIRE_ESM|cannot use import statement outside a module',
+              'Node: native module failed to load': r'ERR_DLOPEN_FAILED|NODE_MODULE_VERSION|GLIBC_',
+              'Node: executable or startup command missing': r'npm (ERR!|error) missing script|node: not found|could not detect.*startup',
+              'Container failed App Service startup health checks': r'did not respond to HTTP pings|failed during startup|startup probe failed|site startup probe failed',
+              'Container stopped or restarted': r'container.{0,100}(has exited|exited|is stopped|is terminating)',
+              'Application listened on its HTTP port': r'API running on port',
+          }
+
+          counts = Counter()
+          try:
+              with zipfile.ZipFile(io.BytesIO(archive)) as files:
+                  logs = sorted(
+                      (item for item in files.infolist() if item.filename.endswith(('.log', '.txt'))),
+                      key=lambda item: item.date_time,
+                      reverse=True,
+                  )[:8]
+                  print('Recent log files examined:', len(logs))
+                  for entry in logs:
+                      with files.open(entry) as stream:
+                          for raw_line in deque(stream, maxlen=1000):
+                              line = raw_line.decode('utf8', errors='replace')
+                              if not re.search(r'2026[-/]11[-/]30', line):
+                                  continue
+                              for label, pattern in categories.items():
+                                  if re.search(pattern, line, re.IGNORECASE):
+                                      counts[label] += 1
+          except zipfile.BadZipFile:
+              raise SystemExit('App Service did not return a readable container log archive')
+
+          for label, count in counts.most_common():
+              print(f'{label}: {count}')
+          if not counts:
+              print('No recognized startup errors were present in the recent logs')
+          PY
