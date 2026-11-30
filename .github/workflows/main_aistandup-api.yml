@@ -18,6 +18,7 @@ jobs:
           import base64
           from collections import Counter, deque
           import io
+          import json
           import os
           import re
           import urllib.error
@@ -146,6 +147,30 @@ jobs:
                                           latest_matches[label] = max(latest_matches.get(label, ''), timestamp.group(0))
           except zipfile.BadZipFile:
               raise SystemExit('App Service did not return a readable container log archive')
+
+          try:
+              index = urllib.request.Request(site + '/api/vfs/LogFiles/', headers=auth_header)
+              with opener.open(index, timeout=6) as response:
+                  entries = json.load(response)
+              print('Application console logs listed:', sum('_default_' in item.get('name', '') for item in entries))
+              print('Log stream index entries:', len(entries))
+          except (OSError, ValueError):
+              print('Log stream index unavailable')
+
+          try:
+              stream_request = urllib.request.Request(site + '/api/logstream/application', headers=auth_header)
+              with opener.open(stream_request, timeout=8) as response:
+                  for _ in range(30):
+                      line = response.readline(16384).decode('utf8', errors='replace')
+                      if not line:
+                          break
+                      for label, pattern in categories.items():
+                          if re.search(pattern, line, re.IGNORECASE):
+                              print('Application log classification:', label)
+          except urllib.error.HTTPError as error:
+              print(f'Application log stream returned HTTP {error.code}')
+          except OSError:
+              print('No application log record before the stream timed out')
 
           for label, count in counts.most_common():
               print(f'{label}: {count}; latest {latest_matches.get(label, "unknown")}')
