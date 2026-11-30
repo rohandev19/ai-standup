@@ -17,10 +17,12 @@ jobs:
           python3 - <<'PY'
           import base64
           from collections import Counter, deque
+          import hashlib
           import io
           import json
           import os
           import re
+          import socket
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -164,6 +166,27 @@ jobs:
                       line = response.readline(16384).decode('utf8', errors='replace')
                       if not line:
                           break
+                      if re.search(categories['Prisma: database is unreachable'], line, re.IGNORECASE):
+                          endpoint = re.search(
+                              r"(?:database server at|database at)\s+[\x60\x22\x27]?([a-z0-9.-]+)(?::(\d+))?",
+                              line, re.IGNORECASE,
+                          )
+                          if endpoint:
+                              database_host = endpoint.group(1).lower()
+                              port = int(endpoint.group(2) or 5432)
+                              provider = 'Neon' if database_host.endswith('.neon.tech') else 'other'
+                              normalized = database_host.replace('-pooler.', '.', 1)
+                              fingerprint = hashlib.sha256(database_host.encode()).hexdigest()[:16]
+                              direct_fingerprint = hashlib.sha256(normalized.encode()).hexdigest()[:16]
+                              print('Database provider and endpoint fingerprint:', provider, fingerprint)
+                              print('Normalized database endpoint fingerprint:', direct_fingerprint)
+                              if provider == 'Neon' and port == 5432:
+                                  try:
+                                      with socket.create_connection((database_host, port), timeout=4):
+                                          print('TCP to database is reachable from the GitHub runner')
+                                  except OSError as error:
+                                      print('TCP to database from GitHub runner failed:', type(error).__name__)
+                              break
                       for label, pattern in categories.items():
                           if re.search(pattern, line, re.IGNORECASE):
                               print('Application log classification:', label)
