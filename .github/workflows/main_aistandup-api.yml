@@ -41,6 +41,25 @@ jobs:
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   return None
 
+          opener = urllib.request.build_opener(NoRedirect)
+          auth_header = {'Authorization': 'Basic ' + credentials}
+          site = 'https://' + host
+
+          def has_deployed_file(path):
+              try:
+                  probe = urllib.request.Request(site + '/api/vfs/site/wwwroot/' + path,
+                                                 headers=auth_header, method='HEAD')
+                  with opener.open(probe, timeout=8) as response:
+                      return response.status == 200
+              except urllib.error.HTTPError as error:
+                  return 'missing' if error.code == 404 else f'HTTP {error.code}'
+              except OSError:
+                  return 'unavailable'
+
+          for path in ('package.json', 'dist/main.js', 'dist/src/main.js',
+                       'node_modules/@prisma/client/package.json'):
+              print(f'Artifact path {path}: {has_deployed_file(path)}')
+
           request = urllib.request.Request(
               'https://' + host + '/api/logs/docker/zip',
               headers={'Authorization': 'Basic ' + credentials},
@@ -73,6 +92,10 @@ jobs:
           }
 
           counts = Counter()
+          exit_codes = Counter()
+          node_versions = Counter()
+          suspected_paths = Counter()
+          latest_matches = {}
           try:
               with zipfile.ZipFile(io.BytesIO(archive)) as files:
                   logs = sorted(
@@ -82,19 +105,38 @@ jobs:
                   )[:8]
                   print('Recent log files examined:', len(logs))
                   for entry in logs:
+                      name = entry.filename.rsplit('/', 1)[-1]
+                      kind = 'application console' if '_default_' in name else 'platform'
+                      print(f'Log type: {kind}; size {entry.file_size} bytes')
                       with files.open(entry) as stream:
                           for raw_line in deque(stream, maxlen=1000):
                               line = raw_line.decode('utf8', errors='replace')
                               if not re.search(r'2026[-/]11[-/]30', line):
                                   continue
+                              code = re.search(r'(?:exit code|exited with(?: code)?)[ :=]+(-?\d+)', line, re.IGNORECASE)
+                              if code:
+                                  exit_codes[code.group(1)] += 1
+                              version = re.search(r'(?:appsvc/node:|Node\.js v)(\d{2}(?:\.\d+\.\d+)?)', line)
+                              if version:
+                                  node_versions[version.group(1)] += 1
+                              for name in ('dist/main.js', 'dist/src/main.js', '@prisma/client', 'bcrypt',
+                                           '@sentry/profiling-node', 'uuid', 'DATABASE_URL', 'JWT_SECRET'):
+                                  if name in line and re.search(r'(?i)error|failed|missing|requires|invalid', line):
+                                      suspected_paths[name] += 1
                               for label, pattern in categories.items():
                                   if re.search(pattern, line, re.IGNORECASE):
                                       counts[label] += 1
+                                      timestamp = re.search(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}', line)
+                                      if timestamp:
+                                          latest_matches[label] = max(latest_matches.get(label, ''), timestamp.group(0))
           except zipfile.BadZipFile:
               raise SystemExit('App Service did not return a readable container log archive')
 
           for label, count in counts.most_common():
-              print(f'{label}: {count}')
+              print(f'{label}: {count}; latest {latest_matches.get(label, "unknown")}')
+          print('Container exit codes:', dict(exit_codes))
+          print('Reported Node versions:', dict(node_versions))
+          print('Known startup paths or variable names mentioned in errors:', dict(suspected_paths))
           if not counts:
               print('No recognized startup errors were present in the recent logs')
           PY
