@@ -1,5 +1,15 @@
 import { Injectable } from '@nestjs/common';
+import { StandupStatus } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
+
+type MemberStreak = {
+  userId: string;
+  name: string;
+  avatarUrl: string | null;
+  currentStreak: number;
+  needsAttention: boolean;
+  totalMissed30d: number;
+};
 
 @Injectable()
 export class AnalyticsService {
@@ -74,58 +84,55 @@ export class AnalyticsService {
       .sort((a, b) => a.date.localeCompare(b.date));
   }
 
-  async getMemberStreaks(workspaceId: string) {
-    // Current streak = consecutive SUBMITTED/LATE days going backwards from today
-    // This is a simplified calculation returning dummy streak for now
-    // since an exact SQL streak calculation requires window functions.
+  async getMemberStreaks(workspaceId: string): Promise<MemberStreak[]> {
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
     const members = await this.prisma.workspaceMember.findMany({
       where: { workspaceId, isActive: true },
-      include: {
+      select: {
+        userId: true,
         user: {
-          select: { name: true, avatarUrl: true },
+          select: {
+            name: true,
+            avatarUrl: true,
+            standupEntries: {
+              where: { workspaceId, standupDate: { gte: thirtyDaysAgo } },
+              orderBy: { standupDate: 'desc' },
+              take: 10,
+              select: { status: true },
+            },
+          },
         },
       },
     });
 
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+    const stats = members.map(({ userId, user }) => {
+      let currentStreak = 0;
+      let consecutiveMisses = 0;
+      let missedCount = 0;
 
-    const stats = await Promise.all(
-      members.map(async (member) => {
-        const recentEntries = await this.prisma.standupEntry.findMany({
-          where: {
-            workspaceId,
-            userId: member.userId,
-            standupDate: { gte: thirtyDaysAgo },
-          },
-          orderBy: { standupDate: 'desc' },
-          take: 10, // Check last 10 days for streak
-        });
-
-        let currentStreak = 0;
-        let consecutiveMisses = 0;
-        let missedCount = 0;
-
-        for (const entry of recentEntries) {
-          if (entry.status === 'MISSED') {
-            if (currentStreak === 0) consecutiveMisses++;
-            missedCount++;
-          } else if (entry.status === 'SUBMITTED' || entry.status === 'LATE') {
-            if (consecutiveMisses === 0) currentStreak++;
-          }
+      for (const { status } of user.standupEntries) {
+        if (status === StandupStatus.MISSED) {
+          if (currentStreak === 0) consecutiveMisses++;
+          missedCount++;
+        } else if (
+          status === StandupStatus.SUBMITTED ||
+          status === StandupStatus.LATE
+        ) {
+          if (consecutiveMisses === 0) currentStreak++;
         }
+      }
 
-        return {
-          userId: member.userId,
-          name: member.user.name,
-          avatarUrl: member.user.avatarUrl,
-          currentStreak,
-          needsAttention: consecutiveMisses >= 3,
-          totalMissed30d: missedCount,
-        };
-      }),
-    );
+      return {
+        userId,
+        name: user.name,
+        avatarUrl: user.avatarUrl,
+        currentStreak,
+        needsAttention: consecutiveMisses >= 3,
+        totalMissed30d: missedCount,
+      };
+    });
 
     return stats.sort((a, b) => b.currentStreak - a.currentStreak);
   }
@@ -157,17 +164,23 @@ export class AnalyticsService {
         : 100;
 
     // 2. Blocker resolution rate
-    const blockers = await this.prisma.blockerFlag.findMany({
+    const blockerCounts = await this.prisma.blockerFlag.groupBy({
+      by: ['isResolved'],
       where: {
         standupEntry: {
           workspaceId,
           standupDate: { gte: thirtyDaysAgo },
         },
       },
+      _count: { _all: true },
     });
 
-    const totalBlockers = blockers.length;
-    const resolvedBlockers = blockers.filter((b) => b.isResolved).length;
+    const resolvedBlockers =
+      blockerCounts.find(({ isResolved }) => isResolved)?._count._all ?? 0;
+    const totalBlockers = blockerCounts.reduce(
+      (total, { _count }) => total + _count._all,
+      0,
+    );
 
     const resolutionRate =
       totalBlockers > 0
