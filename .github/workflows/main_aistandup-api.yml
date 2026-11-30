@@ -28,16 +28,34 @@ jobs:
 
       - name: Install dependencies & build API
         run: |
-          pnpm install --no-frozen-lockfile
-          pnpm --filter=@ai-standup/shared build
+          pnpm install --frozen-lockfile
           pnpm --filter=api exec prisma generate
           pnpm run build --filter=api
-          pnpm --filter=api --prod deploy deploy-api
-          cd deploy-api
-          node node_modules/prisma/build/index.js generate --schema=prisma/schema.prisma
-          cd ..
-          cp -rL deploy-api deploy-prod
         env:
+          DATABASE_URL: "postgresql://placeholder:placeholder@localhost:5432/db"
+          DATABASE_URL_UNPOOLED: "postgresql://placeholder:placeholder@localhost:5432/db"
+
+      - name: Package API with locked production dependencies
+        run: |
+          # pnpm 9 deploy resolves dependencies without the workspace lockfile.
+          pnpm exec turbo prune api --docker --out-dir=azure-pruned
+          pnpm --dir azure-pruned/json install --prod --frozen-lockfile
+          cp -R packages/shared/dist azure-pruned/json/packages/shared/
+
+          mkdir -p deploy-prod/node_modules
+          cp -R apps/api/package.json apps/api/dist apps/api/prisma deploy-prod/
+          cp -rL azure-pruned/json/node_modules/. deploy-prod/node_modules/
+          api_modules=azure-pruned/json/apps/api/node_modules
+          if [ -d "$api_modules" ]; then
+            cp -rL "$api_modules/." deploy-prod/node_modules/
+          fi
+
+          cd deploy-prod
+          node node_modules/prisma/build/index.js generate --schema=prisma/schema.prisma
+          test -f dist/main.js || test -f dist/src/main.js
+          node -e "require('@ai-standup/shared'); require('@prisma/client')"
+        env:
+          HUSKY: '0'
           DATABASE_URL: "postgresql://placeholder:placeholder@localhost:5432/db"
           DATABASE_URL_UNPOOLED: "postgresql://placeholder:placeholder@localhost:5432/db"
 
