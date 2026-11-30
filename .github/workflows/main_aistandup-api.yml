@@ -54,6 +54,12 @@ jobs:
           node node_modules/prisma/build/index.js generate --schema=prisma/schema.prisma
           test -f dist/main.js || test -f dist/src/main.js
           node -e "require('@ai-standup/shared'); require('@prisma/client')"
+
+          # Oryx uses this manifest to unpack dependencies on the runtime worker.
+          tar -czf node_modules.tar.gz -C node_modules .
+          tar -tzf node_modules.tar.gz ./@nestjs/core/package.json ./.prisma/client/default.js >/dev/null
+          printf '%s\n' 'compressedNodeModulesFile="node_modules.tar.gz"' > oryx-manifest.toml
+          zip -qr ../deploy-prod.zip package.json dist prisma node_modules.tar.gz oryx-manifest.toml
         env:
           HUSKY: '0'
           DATABASE_URL: "postgresql://placeholder:placeholder@localhost:5432/db"
@@ -65,5 +71,6 @@ jobs:
         with:
           app-name: 'aistandup-api'
           slot-name: 'Production'
-          package: ./deploy-prod
+          package: ./deploy-prod.zip
+          restart: true
           publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_365281AFAB5C4B7195D3A0BA8941C9C3 }}
