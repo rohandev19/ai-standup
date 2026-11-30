@@ -57,8 +57,23 @@ jobs:
                   return 'unavailable'
 
           for path in ('package.json', 'dist/main.js', 'dist/src/main.js',
-                       'node_modules/@prisma/client/package.json'):
+                       'node_modules/@prisma/client/package.json',
+                       'node_modules/@nestjs/core/package.json', 'node_modules.tar.gz',
+                       'node_modules.zip', 'oryx-manifest.toml', '.deployment'):
               print(f'Artifact path {path}: {has_deployed_file(path)}')
+
+          try:
+              manifest_request = urllib.request.Request(
+                  site + '/api/vfs/site/wwwroot/oryx-manifest.toml', headers=auth_header,
+              )
+              with opener.open(manifest_request, timeout=8) as response:
+                  manifest = response.read(8192).decode('utf8', errors='replace')
+              print('Oryx dependency extraction metadata exists:',
+                    bool(re.search(r'(?im)^compressedNodeModulesFile\s*=', manifest)))
+          except urllib.error.HTTPError as error:
+              print(f'Oryx manifest read returned HTTP {error.code}')
+          except OSError:
+              print('Oryx manifest read unavailable')
 
           request = urllib.request.Request(
               'https://' + host + '/api/logs/docker/zip',
