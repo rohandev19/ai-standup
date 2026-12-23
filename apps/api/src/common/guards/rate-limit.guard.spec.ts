@@ -55,6 +55,21 @@ describe('RateLimitGuard', () => {
     );
   });
 
+  it('sets the expiry again on the first blocked request, so a lost EXPIRE cannot block an IP for good', async () => {
+    const context = createMockContext('192.0.2.1', '/auth/login');
+
+    redisService.incr.mockResolvedValue(5);
+    await guard.canActivate(context);
+    expect(redisService.expire).not.toHaveBeenCalled();
+
+    redisService.incr.mockResolvedValue(6);
+    await expect(guard.canActivate(context)).rejects.toThrow(HttpException);
+    expect(redisService.expire).toHaveBeenCalledWith(
+      'ratelimit:/auth/login:192.0.2.1',
+      60,
+    );
+  });
+
   it('should fail-open and allow request if Redis throws a network error', async () => {
     redisService.incr.mockRejectedValue(new Error('ECONNREFUSED'));
 

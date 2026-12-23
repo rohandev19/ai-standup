@@ -4,14 +4,17 @@ import {
   ExecutionContext,
   ForbiddenException,
   BadRequestException,
+  Logger,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PrismaService } from '../prisma/prisma.service';
 import { ROLES_KEY } from '../decorators/roles.decorator';
-import { WorkspaceRole } from '@prisma/client';
+import { Prisma, WorkspaceRole } from '@prisma/client';
 
 @Injectable()
 export class WorkspaceMembershipGuard implements CanActivate {
+  private readonly logger = new Logger(WorkspaceMembershipGuard.name);
+
   constructor(
     private readonly reflector: Reflector,
     private readonly prisma: PrismaService,
@@ -30,18 +33,7 @@ export class WorkspaceMembershipGuard implements CanActivate {
       throw new ForbiddenException('Authentication required');
     }
 
-    // Attempt to extract workspaceId from params, query, or body
-    let workspaceId =
-      request.params?.id ||
-      request.params?.workspaceId ||
-      request.query?.workspaceId ||
-      request.body?.workspaceId;
-
-    // In some cases we might use custom headers
-    if (!workspaceId && request.headers['x-workspace-id']) {
-      workspaceId = request.headers['x-workspace-id'] as string;
-    }
-
+    const workspaceId = request.params?.workspaceId || request.params?.id;
     if (!workspaceId) {
       throw new BadRequestException('workspaceId is missing from request');
     }
@@ -54,19 +46,8 @@ export class WorkspaceMembershipGuard implements CanActivate {
     });
 
     if (!membership || !membership.isActive) {
-      await this.prisma.auditLog.create({
-        data: {
-          workspaceId,
-          userId: user.id,
-          action: 'SECURITY_VIOLATION',
-          entityType: 'Workspace',
-          entityId: workspaceId,
-          metadataJson: {
-            reason: 'unauthorized_access_attempt',
-            path: request.route?.path || request.url,
-            method: request.method,
-          },
-        },
+      await this.recordViolation(request, workspaceId, {
+        reason: 'unauthorized_access_attempt',
       });
       throw new ForbiddenException('You do not have access to this workspace');
     }
@@ -74,21 +55,10 @@ export class WorkspaceMembershipGuard implements CanActivate {
     // Check role if specified
     if (requiredRoles && requiredRoles.length > 0) {
       if (!requiredRoles.includes(membership.role)) {
-        await this.prisma.auditLog.create({
-          data: {
-            workspaceId,
-            userId: user.id,
-            action: 'SECURITY_VIOLATION',
-            entityType: 'Workspace',
-            entityId: workspaceId,
-            metadataJson: {
-              reason: 'insufficient_role',
-              requiredRoles,
-              actualRole: membership.role,
-              path: request.route?.path || request.url,
-              method: request.method,
-            },
-          },
+        await this.recordViolation(request, workspaceId, {
+          reason: 'insufficient_role',
+          requiredRoles,
+          actualRole: membership.role,
         });
         throw new ForbiddenException(
           'You do not have the required role in this workspace',
@@ -100,5 +70,33 @@ export class WorkspaceMembershipGuard implements CanActivate {
     request.workspaceMembership = membership;
 
     return true;
+  }
+
+  /** The answer stays 403 when this fails, e.g. because the workspace id does not exist. */
+  private async recordViolation(
+    request: any,
+    workspaceId: string,
+    details: Prisma.InputJsonObject,
+  ) {
+    try {
+      await this.prisma.auditLog.create({
+        data: {
+          workspaceId,
+          userId: request.user.id,
+          action: 'SECURITY_VIOLATION',
+          entityType: 'Workspace',
+          entityId: workspaceId,
+          metadataJson: {
+            ...details,
+            path: request.route?.path || request.url,
+            method: request.method,
+          },
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Access refused but not in the audit log: user ${request.user.id}, workspace ${workspaceId}: ${(error as Error).message}`,
+      );
+    }
   }
 }

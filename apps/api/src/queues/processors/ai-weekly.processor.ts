@@ -2,8 +2,9 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { SummariesService } from '../../summaries/summaries.service';
+import { WORKER_OPTIONS } from '../queue-options';
 
-@Processor('ai-weekly-digest')
+@Processor('ai-weekly-digest', WORKER_OPTIONS)
 export class AiWeeklyDigestProcessor extends WorkerHost {
   private readonly logger = new Logger(AiWeeklyDigestProcessor.name);
 

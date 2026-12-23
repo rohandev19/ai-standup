@@ -9,7 +9,6 @@ interface OnboardingWizardProps {
   workspace: {
     id: string;
     name?: string;
-    timezone?: string;
     standupWindowStart?: string;
     standupWindowEnd?: string;
     workingDays?: number[];
@@ -25,7 +24,8 @@ export default function OnboardingWizard({ workspace, onComplete }: OnboardingWi
   const [error, setError] = useState('');
 
   const [name, setName] = useState(workspace.name || '');
-  const [timezone, setTimezone] = useState(workspace.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone);
+  // Not workspace.timezone: until this form is saved, that is only the database default
+  const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
   const [standupWindowStart, setStandupWindowStart] = useState(workspace.standupWindowStart || '09:00');
   const [standupWindowEnd, setStandupWindowEnd] = useState(workspace.standupWindowEnd || '11:00');
   const [workingDays, setWorkingDays] = useState<number[]>(workspace.workingDays || [1, 2, 3, 4, 5]);
@@ -73,7 +73,8 @@ export default function OnboardingWizard({ workspace, onComplete }: OnboardingWi
 
       onComplete();
     } catch (err: unknown) {
-      setError((err as Error).message || 'Failed to save settings. Please try again.');
+      const { response } = err as { response?: { data?: { message?: string | string[] } } };
+      setError(response?.data?.message?.toString() || 'Failed to save settings. Please try again.');
     } finally {
       setIsLoading(false);
     }

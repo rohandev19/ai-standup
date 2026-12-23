@@ -2,6 +2,7 @@ import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { Redis } from 'ioredis';
 import * as fs from 'fs';
 import * as path from 'path';
+import { redisTls } from './redis-tls';
 
 interface FallbackStoreItem {
   value: string;
@@ -13,6 +14,7 @@ export class RedisService
   extends Redis
   implements OnModuleInit, OnModuleDestroy
 {
+  // Only holds what was written while Redis was unreachable.
   private memoryStore = new Map<string, FallbackStoreItem>();
   private readonly fallbackFilePath = path.resolve(
     process.cwd(),
@@ -48,10 +50,7 @@ export class RedisService
     if (redisUrl) {
       super(redisUrl, {
         ...baseOptions,
-        tls:
-          redisUrl.startsWith('rediss://') || redisUrl.includes('upstash')
-            ? { rejectUnauthorized: false }
-            : undefined,
+        tls: redisTls(),
       });
     } else {
       super({
@@ -59,10 +58,7 @@ export class RedisService
         host: redisHost,
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
         password: process.env.REDIS_PASSWORD || undefined,
-        tls:
-          process.env.REDIS_HOST && process.env.REDIS_HOST !== 'localhost'
-            ? { rejectUnauthorized: false }
-            : undefined,
+        tls: redisTls(),
       });
     }
 
@@ -93,20 +89,15 @@ export class RedisService
   }
 
   private saveFallbackStore(): void {
+    const now = Date.now();
+    for (const [key, item] of this.memoryStore) {
+      if (item.expiresAt && item.expiresAt <= now) this.memoryStore.delete(key);
+    }
     if (!this.isDev()) return;
     try {
-      const obj: Record<string, FallbackStoreItem> = {};
-      const now = Date.now();
-      for (const [key, item] of this.memoryStore.entries()) {
-        if (!item.expiresAt || item.expiresAt > now) {
-          obj[key] = item;
-        } else {
-          this.memoryStore.delete(key);
-        }
-      }
       fs.writeFileSync(
         this.fallbackFilePath,
-        JSON.stringify(obj, null, 2),
+        JSON.stringify(Object.fromEntries(this.memoryStore), null, 2),
         'utf-8',
       );
     } catch {
@@ -145,22 +136,23 @@ export class RedisService
 
   override async set(key: any, value: any, ...args: any[]): Promise<any> {
     const strKey = String(key);
-    const strVal = String(value);
-    this.setMemoryItem(strKey, strVal, args);
 
-    if (this.status !== 'ready') {
-      return 'OK';
+    if (this.status === 'ready') {
+      try {
+        const result = await super.set(key, value, ...args);
+        // Redis now has the newer value; an old local copy would outlive a delete elsewhere.
+        if (this.memoryStore.delete(strKey)) this.saveFallbackStore();
+        return result;
+      } catch (err: unknown) {
+        console.warn(
+          `[RedisService] set(${strKey}) fallback to memoryStore:`,
+          (err as Error)?.message,
+        );
+      }
     }
 
-    try {
-      return await super.set(key, value, ...args);
-    } catch (err: unknown) {
-      console.warn(
-        `[RedisService] set(${strKey}) fallback to memoryStore:`,
-        (err as Error)?.message,
-      );
-      return 'OK';
-    }
+    this.setMemoryItem(strKey, String(value), args);
+    return 'OK';
   }
 
   override async get(key: any): Promise<any> {

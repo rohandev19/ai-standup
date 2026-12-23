@@ -19,8 +19,12 @@ describe('SummariesService', () => {
           provide: PrismaService,
           useValue: {
             standupEntry: { findMany: jest.fn() },
-            aiSummary: { upsert: jest.fn() },
+            aiSummary: { upsert: jest.fn(), findMany: jest.fn() },
             weeklyDigest: { upsert: jest.fn() },
+            workspace: {
+              findUnique: jest.fn(),
+              findUniqueOrThrow: jest.fn(),
+            },
             workspaceMember: { findMany: jest.fn().mockResolvedValue([]) },
           },
         },
@@ -37,11 +41,7 @@ describe('SummariesService', () => {
         },
         {
           provide: NotificationsService,
-          useValue: { createNotification: jest.fn() },
-        },
-        {
-          provide: getQueueToken('email'),
-          useValue: { add: jest.fn() },
+          useValue: { notifyAdmins: jest.fn() },
         },
         {
           provide: getQueueToken('ai-summary'),
@@ -97,6 +97,74 @@ describe('SummariesService', () => {
           create: expect.any(Object),
         }),
       );
+    });
+
+    it('saves who did not submit and the real submission rate', async () => {
+      jest
+        .spyOn(prismaService.standupEntry, 'findMany')
+        .mockResolvedValue([{ userId: 'u1', user: { name: 'Ana' } } as any]);
+      (prismaService.workspaceMember.findMany as jest.Mock).mockResolvedValue([
+        { userId: 'u1', user: { name: 'Ana' } },
+        { userId: 'u2', user: { name: 'Budi' } },
+        { userId: 'u3', user: { name: 'Citra' } },
+      ]);
+      jest.spyOn(aiService, 'generateDailySummary').mockResolvedValue('text');
+      const upsert = prismaService.aiSummary.upsert as jest.Mock;
+      upsert.mockResolvedValue({ id: 'summary-1' });
+
+      await service.generateDailySummary('ws-1', new Date('2026-12-21'));
+
+      const numbers = {
+        entryCount: 1,
+        submissionRate: 33,
+        missedMembers: ['Budi', 'Citra'],
+      };
+      const { create, update } = upsert.mock.calls[0][0];
+      expect(create).toMatchObject(numbers);
+      expect(update).toMatchObject(numbers);
+    });
+  });
+
+  it('keeps an existing summary when a later try fails', async () => {
+    const upsert = prismaService.aiSummary.upsert as jest.Mock;
+    await service.saveSummary('ws-1', new Date('2026-12-21'), 'AI failed');
+    expect(upsert.mock.calls[0][0].update).toEqual({});
+  });
+
+  it('gives the weekly digest the real rate and only repeated misses', async () => {
+    const entry = (name: string, status: string) => ({
+      status,
+      user: { name },
+      standupDate: new Date('2026-12-21'),
+      blockerFlag: null,
+    });
+    jest
+      .spyOn(prismaService.standupEntry, 'findMany')
+      .mockResolvedValue([
+        entry('Ana', 'SUBMITTED'),
+        entry('Ana', 'LATE'),
+        entry('Budi', 'MISSED'),
+        entry('Budi', 'MISSED'),
+        entry('Citra', 'MISSED'),
+      ] as any);
+    (prismaService.workspace.findUnique as jest.Mock).mockResolvedValue({
+      name: 'Team',
+      _count: { members: 3 },
+    });
+    (prismaService.aiSummary.findMany as jest.Mock).mockResolvedValue([]);
+    const ask = jest
+      .spyOn(aiService, 'generateWeeklyDigest')
+      .mockResolvedValue('digest');
+    const upsert = prismaService.weeklyDigest.upsert as jest.Mock;
+    upsert.mockResolvedValue({ id: 'digest-1' });
+
+    await service.generateWeeklyDigest('ws-1', new Date('2026-12-25'));
+
+    expect(ask.mock.calls[0].slice(3, 8)).toEqual([3, 40, 0, 0, 'Budi']);
+    expect(upsert.mock.calls[0][0].create).toMatchObject({
+      totalEntries: 2,
+      avgSubmissionRate: 40,
+      topMissers: ['Budi'],
     });
   });
 });

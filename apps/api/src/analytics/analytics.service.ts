@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { StandupStatus } from '@prisma/client';
+import { DateTime } from 'luxon';
 import { PrismaService } from '../common/prisma/prisma.service';
 
 type MemberStreak = {
@@ -19,28 +20,41 @@ export class AnalyticsService {
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - days);
 
-    // Group entries by date
-    const entries = await this.prisma.standupEntry.groupBy({
-      by: ['standupDate'],
-      where: {
-        workspaceId,
-        standupDate: { gte: startDate },
-        status: { in: ['SUBMITTED', 'LATE'] },
-      },
-      _count: { _all: true },
-    });
+    const [groups, workspace] = await Promise.all([
+      this.prisma.standupEntry.groupBy({
+        by: ['standupDate', 'status'],
+        where: { workspaceId, standupDate: { gte: startDate } },
+        _count: { _all: true },
+      }),
+      this.prisma.workspace.findUniqueOrThrow({
+        where: { id: workspaceId },
+        select: {
+          timezone: true,
+          _count: { select: { members: { where: { isActive: true } } } },
+        },
+      }),
+    ]);
 
-    // Active members
-    const membersCount = await this.prisma.workspaceMember.count({
-      where: { workspaceId, isActive: true },
-    });
+    // Once a window closes, everyone who was a member that day has an entry (MISSED included),
+    // so a day is measured against its own entries and not against today's team size.
+    const byDate = new Map<string, { submitted: number; expected: number }>();
+    for (const { standupDate, status, _count } of groups) {
+      const date = standupDate.toISOString().split('T')[0];
+      const day = byDate.get(date) ?? { submitted: 0, expected: 0 };
+      day.expected += _count._all;
+      if (status !== StandupStatus.MISSED) day.submitted += _count._all;
+      byDate.set(date, day);
+    }
 
-    if (membersCount === 0) return [];
+    // Today has no MISSED entries until its window closes
+    const today = DateTime.now().setZone(workspace.timezone).toISODate();
+    const open = today && byDate.get(today);
+    if (open) open.expected = Math.max(open.expected, workspace._count.members);
 
-    return entries
-      .map((e) => ({
-        date: e.standupDate.toISOString().split('T')[0],
-        rate: Math.round((e._count._all / membersCount) * 100),
+    return [...byDate]
+      .map(([date, { submitted, expected }]) => ({
+        date,
+        rate: Math.round((submitted / expected) * 100),
       }))
       .sort((a, b) => a.date.localeCompare(b.date));
   }
@@ -99,7 +113,6 @@ export class AnalyticsService {
             standupEntries: {
               where: { workspaceId, standupDate: { gte: thirtyDaysAgo } },
               orderBy: { standupDate: 'desc' },
-              take: 10,
               select: { status: true },
             },
           },
@@ -108,29 +121,20 @@ export class AnalyticsService {
     });
 
     const stats = members.map(({ userId, user }) => {
-      let currentStreak = 0;
-      let consecutiveMisses = 0;
-      let missedCount = 0;
-
-      for (const { status } of user.standupEntries) {
-        if (status === StandupStatus.MISSED) {
-          if (currentStreak === 0) consecutiveMisses++;
-          missedCount++;
-        } else if (
-          status === StandupStatus.SUBMITTED ||
-          status === StandupStatus.LATE
-        ) {
-          if (consecutiveMisses === 0) currentStreak++;
-        }
-      }
+      // Newest first: a streak is how many entries come before the first one of the other kind
+      const missed = user.standupEntries.map(
+        ({ status }) => status === StandupStatus.MISSED,
+      );
+      const lengthBefore = (kind: boolean) =>
+        missed.includes(kind) ? missed.indexOf(kind) : missed.length;
 
       return {
         userId,
         name: user.name,
         avatarUrl: user.avatarUrl,
-        currentStreak,
-        needsAttention: consecutiveMisses >= 3,
-        totalMissed30d: missedCount,
+        currentStreak: lengthBefore(true),
+        needsAttention: lengthBefore(false) >= 3,
+        totalMissed30d: missed.filter(Boolean).length,
       };
     });
 
@@ -138,42 +142,41 @@ export class AnalyticsService {
   }
 
   async getHealthScore(workspaceId: string) {
-    const membersCount = await this.prisma.workspaceMember.count({
-      where: { workspaceId, isActive: true },
-    });
-
-    if (membersCount === 0)
-      return { score: 100, submissionRate: 100, resolutionRate: 100 };
-
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    // 1. Submission rate over 30 days
-    const totalPossible = membersCount * 22; // approx working days in 30 days
-    const submittedCount = await this.prisma.standupEntry.count({
-      where: {
-        workspaceId,
-        standupDate: { gte: thirtyDaysAgo },
-        status: { in: ['SUBMITTED', 'LATE'] },
-      },
-    });
+    const [entryCounts, blockerCounts] = await Promise.all([
+      this.prisma.standupEntry.groupBy({
+        by: ['status'],
+        where: { workspaceId, standupDate: { gte: thirtyDaysAgo } },
+        _count: { _all: true },
+      }),
+      this.prisma.blockerFlag.groupBy({
+        by: ['isResolved'],
+        where: {
+          standupEntry: {
+            workspaceId,
+            standupDate: { gte: thirtyDaysAgo },
+          },
+        },
+        _count: { _all: true },
+      }),
+    ]);
 
+    // 1. Submission rate over 30 days. MISSED entries are the days people skipped.
+    const totalEntries = entryCounts.reduce(
+      (total, { _count }) => total + _count._all,
+      0,
+    );
+    const missedEntries =
+      entryCounts.find(({ status }) => status === StandupStatus.MISSED)?._count
+        ._all ?? 0;
     const submissionRate =
-      totalPossible > 0
-        ? Math.min(100, Math.round((submittedCount / totalPossible) * 100))
+      totalEntries > 0
+        ? Math.round((1 - missedEntries / totalEntries) * 100)
         : 100;
 
     // 2. Blocker resolution rate
-    const blockerCounts = await this.prisma.blockerFlag.groupBy({
-      by: ['isResolved'],
-      where: {
-        standupEntry: {
-          workspaceId,
-          standupDate: { gte: thirtyDaysAgo },
-        },
-      },
-      _count: { _all: true },
-    });
 
     const resolvedBlockers =
       blockerCounts.find(({ isResolved }) => isResolved)?._count._all ?? 0;

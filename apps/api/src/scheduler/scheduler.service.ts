@@ -3,8 +3,10 @@ import { Cron } from '@nestjs/schedule';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { RedisService } from '../common/redis/redis.service';
 import { DateTime } from 'luxon';
 import { NotificationsService } from '../notifications/notifications.service';
+import { atTime, isWorkingDay, toDateOnly } from '../common/workspace-time';
 
 @Injectable()
 export class SchedulerService {
@@ -17,16 +19,23 @@ export class SchedulerService {
     private readonly aiWeeklyDigestQueue: Queue,
     @InjectQueue('email') private readonly emailQueue: Queue,
     private readonly notificationsService: NotificationsService,
+    private readonly redis: RedisService,
   ) {}
 
-  /**
-   * Helper to determine if a given date is a working day based on workspace settings.
-   * Luxon weekday: 1 (Mon) to 7 (Sun)
-   * Prisma workingDays: array of 0 (Sun) to 6 (Sat)
-   */
-  private isWorkingDay(date: DateTime, workingDays: number[]): boolean {
-    const jsDay = date.weekday === 7 ? 0 : date.weekday;
-    return workingDays.includes(jsDay) || workingDays.includes(date.weekday);
+  /** Active members without any standup entry on `day`. */
+  private membersWithoutEntry(workspaceId: string, day: Date) {
+    return this.prisma.workspaceMember.findMany({
+      where: {
+        workspaceId,
+        isActive: true,
+        user: { standupEntries: { none: { workspaceId, standupDate: day } } },
+      },
+      select: {
+        userId: true,
+        isMuted: true,
+        user: { select: { email: true, globalEmailPref: true } },
+      },
+    });
   }
 
   // Window Close Processor - Runs every 5 minutes (Phase 4.4)
@@ -34,84 +43,59 @@ export class SchedulerService {
   async processWindowClose() {
     this.logger.log('CRON: Running Window Close Processor');
 
-    // Get all active workspaces
     const workspaces = await this.prisma.workspace.findMany({
-      include: {
-        members: {
-          where: { isActive: true },
-        },
+      select: {
+        id: true,
+        timezone: true,
+        workingDays: true,
+        standupWindowEnd: true,
+        lastProcessedDate: true,
+        subscriptionTier: true,
       },
     });
 
     for (const workspace of workspaces) {
       try {
-        const localTime = DateTime.now().setZone(workspace.timezone);
-        if (!localTime.isValid) {
+        const now = DateTime.now().setZone(workspace.timezone);
+        if (!now.isValid) {
           this.logger.warn(
             `Invalid timezone ${workspace.timezone} for workspace ${workspace.id}`,
           );
           continue;
         }
 
-        // Check if today is a working day
+        // The last run of a day is at 23:55, so the first run after midnight
+        // still belongs to the day before: it closes windows that end after 23:55.
+        const day = now.minus({ minutes: 5 });
         const workingDays = workspace.workingDays;
-        if (!this.isWorkingDay(localTime, workingDays)) {
+        if (!isWorkingDay(day, workingDays)) {
           continue;
         }
 
-        const localDateString = localTime.toISODate(); // e.g. "2026-08-23"
-
-        // Parse standupWindowEnd (e.g., "10:00")
-        const [endHour, endMinute] = workspace.standupWindowEnd
-          .split(':')
-          .map(Number);
-
-        // Create a DateTime representing the window close time for today in local timezone
-        const windowCloseTime = localTime.set({
-          hour: endHour,
-          minute: endMinute,
-          second: 0,
-          millisecond: 0,
-        });
-
-        // If current time is past the window close time, AND we haven't processed today yet
-        const lastProcessedStr = workspace.lastProcessedDate
-          ? DateTime.fromJSDate(workspace.lastProcessedDate).toISODate()
-          : null;
+        const standupDate = toDateOnly(day);
+        const alreadyProcessed =
+          workspace.lastProcessedDate?.getTime() === standupDate.getTime();
 
         if (
-          localTime > windowCloseTime &&
-          localDateString !== lastProcessedStr
+          now > atTime(day, workspace.standupWindowEnd) &&
+          !alreadyProcessed
         ) {
+          const dateString = day.toISODate();
           this.logger.log(
-            `Window closed for workspace ${workspace.id} on ${localDateString}`,
+            `Window closed for workspace ${workspace.id} on ${dateString}`,
           );
 
-          // 1. Find all active members who haven't submitted today
-          const startOfLocalDay = localTime.startOf('day').toJSDate();
-
-          const submittedEntries = await this.prisma.standupEntry.findMany({
-            where: {
-              workspaceId: workspace.id,
-              standupDate: startOfLocalDay,
-            },
-            select: { userId: true },
-          });
-          const submittedUserIds = new Set(
-            submittedEntries.map((e) => e.userId),
+          // 1. Create MISSED entries for active members who haven't submitted
+          const missedMembers = await this.membersWithoutEntry(
+            workspace.id,
+            standupDate,
           );
-
-          const missedMembers = workspace.members.filter(
-            (m) => !submittedUserIds.has(m.userId),
-          );
-
-          // 2. Create MISSED entries
           if (missedMembers.length > 0) {
             await this.prisma.standupEntry.createMany({
               data: missedMembers.map((m) => ({
                 workspaceId: workspace.id,
                 userId: m.userId,
-                standupDate: startOfLocalDay,
+                standupDate,
                 status: 'MISSED',
                 submittedAt: new Date(), // UTC time of execution
               })),
@@ -119,30 +103,25 @@ export class SchedulerService {
             });
           }
 
-          // 3. Update lastProcessedDate
-          await this.prisma.workspace.update({
-            where: { id: workspace.id },
-            data: { lastProcessedDate: startOfLocalDay },
-          });
+          // The jobId makes a second API instance, or a retry on the next run,
+          // reuse the job that is already queued for this day.
+          const jobData = {
+            workspaceId: workspace.id,
+            targetDate: standupDate,
+          };
+          const jobSuffix = `${workspace.id}-${dateString}`;
 
-          // 4. Dispatch AI Summary job (PRO and ENTERPRISE only)
+          // 2. Dispatch AI Summary job (PRO and ENTERPRISE only)
           if (workspace.subscriptionTier !== 'FREE') {
-            await this.aiSummaryQueue.add(
-              'generate-daily-summary',
-              { workspaceId: workspace.id, targetDate: startOfLocalDay },
-              { attempts: 3, backoff: { type: 'exponential', delay: 5000 } },
-            );
+            await this.aiSummaryQueue.add('generate-daily-summary', jobData, {
+              jobId: `daily-${jobSuffix}`,
+            });
           }
 
-          // 5. Check if it's the last working day of the week to dispatch Weekly Digest
-          // We assume workingDays is sorted. E.g. [1, 2, 3, 4, 5] -> last is 5 (Friday)
-          const sortedWorkingDays = [...workingDays].sort();
-          const lastWorkingDayOfWeek =
-            sortedWorkingDays[sortedWorkingDays.length - 1];
-          const jsDay = localTime.weekday === 7 ? 0 : localTime.weekday;
-
+          // 3. Dispatch the Weekly Digest on the last working day of the week
+          const jsDay = day.weekday % 7;
           if (
-            jsDay === lastWorkingDayOfWeek &&
+            jsDay === Math.max(...workingDays) &&
             workspace.subscriptionTier === 'ENTERPRISE'
           ) {
             this.logger.log(
@@ -150,10 +129,19 @@ export class SchedulerService {
             );
             await this.aiWeeklyDigestQueue.add(
               'generate-weekly-digest',
-              { workspaceId: workspace.id, targetDate: startOfLocalDay },
-              { attempts: 3, backoff: { type: 'exponential', delay: 5000 } },
+              jobData,
+              {
+                jobId: `weekly-${jobSuffix}`,
+                delay: 10 * 60 * 1000, // the digest reads today's summary, so let it finish first
+              },
             );
           }
+
+          // 4. Last, so that a failure above is retried on the next run
+          await this.prisma.workspace.update({
+            where: { id: workspace.id },
+            data: { lastProcessedDate: standupDate },
+          });
         }
       } catch (error) {
         this.logger.error(
@@ -170,15 +158,12 @@ export class SchedulerService {
     this.logger.log('CRON: Running Submission Reminder Processor');
 
     const workspaces = await this.prisma.workspace.findMany({
-      include: {
-        members: {
-          where: { isActive: true },
-          include: {
-            user: {
-              select: { id: true, globalEmailPref: true, email: true },
-            },
-          },
-        },
+      select: {
+        id: true,
+        name: true,
+        timezone: true,
+        workingDays: true,
+        standupWindowEnd: true,
       },
     });
 
@@ -186,40 +171,27 @@ export class SchedulerService {
       try {
         const localTime = DateTime.now().setZone(workspace.timezone);
         if (!localTime.isValid) continue;
+        if (!isWorkingDay(localTime, workspace.workingDays)) continue;
 
-        const workingDays = workspace.workingDays;
-        if (!this.isWorkingDay(localTime, workingDays)) continue;
-
-        const [endHour, endMinute] = workspace.standupWindowEnd
-          .split(':')
-          .map(Number);
-        const windowCloseTime = localTime.set({
-          hour: endHour,
-          minute: endMinute,
-          second: 0,
-          millisecond: 0,
-        });
-
+        const windowCloseTime = atTime(localTime, workspace.standupWindowEnd);
         const thirtyMinsBefore = windowCloseTime.minus({ minutes: 30 });
         const twentyFiveMinsBefore = windowCloseTime.minus({ minutes: 25 });
 
         // Check if current time is exactly in the [T-30, T-25) window
         if (localTime >= thirtyMinsBefore && localTime < twentyFiveMinsBefore) {
-          const startOfLocalDay = localTime.startOf('day').toJSDate();
+          // Every API instance runs this cron; only the first one sends.
+          const isFirst = (await this.redis.set(
+            `standup-reminder:${workspace.id}:${localTime.toISODate()}`,
+            '1',
+            'EX',
+            3600,
+            'NX',
+          )) as 'OK' | null;
+          if (!isFirst) continue;
 
-          const submittedEntries = await this.prisma.standupEntry.findMany({
-            where: {
-              workspaceId: workspace.id,
-              standupDate: startOfLocalDay,
-            },
-            select: { userId: true },
-          });
-          const submittedUserIds = new Set(
-            submittedEntries.map((e) => e.userId),
-          );
-
-          const membersToRemind = workspace.members.filter(
-            (m) => !submittedUserIds.has(m.userId),
+          const membersToRemind = await this.membersWithoutEntry(
+            workspace.id,
+            toDateOnly(localTime),
           );
 
           for (const member of membersToRemind) {

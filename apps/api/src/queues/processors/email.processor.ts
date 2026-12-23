@@ -2,6 +2,7 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job } from 'bullmq';
 import { Logger } from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
+import { WORKER_OPTIONS } from '../queue-options';
 
 type EmailJobData = {
   email: string;
@@ -13,7 +14,7 @@ type EmailJobData = {
   token?: string;
 };
 
-@Processor('email')
+@Processor('email', WORKER_OPTIONS)
 export class EmailProcessor extends WorkerHost {
   private readonly logger = new Logger(EmailProcessor.name);
   private transporter: nodemailer.Transporter | null = null;
@@ -53,15 +54,12 @@ export class EmailProcessor extends WorkerHost {
   }
 
   async process(job: Job<EmailJobData, any, string>): Promise<void> {
-    this.logger.log(
-      `=== Processing email job ${job.id} of type ${job.name} ===`,
-    );
-    this.logger.log(`Job data: ${JSON.stringify(job.data)}`);
+    // Never log job.data: it holds invite, verification and password-reset tokens.
+    this.logger.log(`Processing email job ${job.id} of type ${job.name}`);
 
     try {
       let subject = '';
       let text = '';
-      const html = '';
 
       switch (job.name) {
         case 'send-reminder':
@@ -99,7 +97,6 @@ export class EmailProcessor extends WorkerHost {
           to: job.data.email,
           subject,
           text,
-          html: html || text,
         };
         await this.transporter.sendMail(mailOptions);
         this.logger.log(
@@ -110,17 +107,14 @@ export class EmailProcessor extends WorkerHost {
         this.logger.log(
           `[MOCK EMAIL] To: ${job.data.email}, Subject: ${subject}`,
         );
-        this.logger.log(`[MOCK EMAIL CONTENT] ${text}`);
+        if (process.env.NODE_ENV !== 'production') {
+          this.logger.log(`[MOCK EMAIL CONTENT] ${text}`);
+        }
       }
 
       this.logger.log(`Successfully processed email job ${job.id}`);
     } catch (error) {
-      this.logger.error(`Failed to process email job ${job.id}`);
-      this.logger.error(`Error details: ${error.message}`);
-      this.logger.error(`Error stack: ${error.stack}`);
-      this.logger.error(
-        `Full error object: ${JSON.stringify(error, Object.getOwnPropertyNames(error))}`,
-      );
+      this.logger.error(`Failed to process email job ${job.id}`, error.stack);
       throw error;
     }
   }

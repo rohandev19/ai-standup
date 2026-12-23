@@ -1,10 +1,11 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Card } from '@/components/Card/Card';
 import { Button } from '@/components/Button/Button';
 import { Input } from '@/components/Input/Input';
 import { useAuth } from '@/contexts/AuthContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
+import { api } from '@/lib/api';
 import Link from 'next/link';
 import styles from './settings.module.css';
 
@@ -47,6 +48,15 @@ export default function SettingsPage() {
     setWindowEnd(activeWorkspace.standupWindowEnd || '11:00');
   }
 
+  const [invite, setInvite] = useState<{ joinCode: string; joinPassword: string } | null>(null);
+  const workspaceId = activeWorkspace?.id;
+  useEffect(() => {
+    if (!workspaceId || myRole === 'MEMBER') return;
+    api.get(`/workspaces/${workspaceId}/join-code`)
+      .then((res) => setInvite(res.data))
+      .catch((err) => console.error('Failed to fetch the room code', err));
+  }, [workspaceId, myRole]);
+
   const toggleDay = (dayValue: number) => {
     if (myRole === 'MEMBER') return;
     setSelectedDays(prev => {
@@ -73,7 +83,6 @@ export default function SettingsPage() {
     setSaveSuccess(false);
 
     try {
-      const { api } = await import('@/lib/api');
       await api(`/workspaces/${activeWorkspace.id}/onboarding`, {
         method: 'PATCH',
         data: {
@@ -208,34 +217,36 @@ export default function SettingsPage() {
         </div>
       </Card>
 
-      <Card className={styles.card}>
-        <h3 className={styles.sectionTitle}>
-          Workspace Invite Details
-        </h3>
-        <div className={styles.formFields}>
-          <p className={styles.hintText}>Share these details with your team members so they can join your workspace.</p>
-          <div className={styles.rowInputs}>
-            <div>
-              <Input label="Room Code" defaultValue={activeWorkspace?.joinCode || ''} disabled />
+      {invite && (
+        <Card className={styles.card}>
+          <h3 className={styles.sectionTitle}>
+            Workspace Invite Details
+          </h3>
+          <div className={styles.formFields}>
+            <p className={styles.hintText}>Share these details with your team members so they can join your workspace.</p>
+            <div className={styles.rowInputs}>
+              <div>
+                <Input label="Room Code" value={invite.joinCode} disabled readOnly />
+              </div>
+              <div>
+                <Input label="Password" value={invite.joinPassword} disabled readOnly />
+              </div>
             </div>
-            <div>
-              <Input label="Password" defaultValue={activeWorkspace?.joinPassword || ''} disabled />
+            <div className={styles.formActions}>
+              <Button 
+                onClick={() => {
+                  const text = `Join my workspace on AI Standup!\nRoom Code: ${invite.joinCode}\nPassword: ${invite.joinPassword}`;
+                  navigator.clipboard.writeText(text);
+                  alert('Invite details copied to clipboard!');
+                }}
+                variant="ghost"
+              >
+                Copy to Clipboard
+              </Button>
             </div>
           </div>
-          <div className={styles.formActions}>
-            <Button 
-              onClick={() => {
-                const text = `Join my workspace on AI Standup!\nRoom Code: ${activeWorkspace?.joinCode}\nPassword: ${activeWorkspace?.joinPassword}`;
-                navigator.clipboard.writeText(text);
-                alert('Invite details copied to clipboard!');
-              }}
-              variant="ghost"
-            >
-              Copy to Clipboard
-            </Button>
-          </div>
-        </div>
-      </Card>
+        </Card>
+      )}
 
       <Card className={styles.card}>
         <h3 className={styles.sectionTitle}>

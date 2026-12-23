@@ -50,7 +50,7 @@ export default function AskAiPage() {
       const response = await api.post(`/workspaces/${activeWorkspace.id}/ask-ai`, {
         question: userMessage.content,
         days: 30,
-      });
+      }, { timeout: 30_000 }); // an answer often takes longer than the usual 15 s
 
       const aiMessage: Message = {
         id: (Date.now() + 1).toString(),

@@ -6,6 +6,8 @@ import {
   Max,
   Matches,
   IsOptional,
+  IsTimeZone,
+  ArrayMinSize,
 } from 'class-validator';
 
 export class UpdateOnboardingDto {
@@ -13,7 +15,9 @@ export class UpdateOnboardingDto {
   @IsOptional()
   name?: string;
 
-  @IsString()
+  @IsTimeZone({
+    message: 'Use a time zone name such as Asia/Jakarta',
+  })
   @IsOptional()
   timezone?: string;
 
@@ -32,6 +36,7 @@ export class UpdateOnboardingDto {
   standupWindowEnd?: string;
 
   @IsArray()
+  @ArrayMinSize(1, { message: 'Pick at least one working day' })
   @IsInt({ each: true })
   @Min(0, { each: true })
   @Max(6, { each: true })

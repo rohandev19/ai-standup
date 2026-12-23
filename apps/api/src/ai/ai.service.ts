@@ -15,6 +15,7 @@ export class AiService {
       this.openai = new OpenAI({
         apiKey,
         baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
+        timeout: 60_000, // the SDK default is 10 minutes per try
       });
       this.logger.log(
         'OpenAI client configured for Google Gemini (AI Studio).',
@@ -30,7 +31,8 @@ export class AiService {
   /**
    * Menggunakan OpenAI Tool Use (function calling) untuk menganalisa blockerText.
    *
-   * Jika client belum diset atau error, mengembalikan null.
+   * Mengembalikan null jika client belum diset atau AI tidak memberi klasifikasi.
+   * Error dilempar agar BullMQ mencoba lagi.
    */
   async extractBlockers(
     blockerText: string,
@@ -115,11 +117,10 @@ Severity guidelines:
         }
       })
       .catch((e) => {
-        // Graceful fallback for the application (return null to save raw text without severity)
         this.logger.warn(
           `AI extraction failed or Circuit Breaker OPEN: ${e.message}`,
         );
-        return null;
+        throw e; // Let BullMQ retry
       });
   }
 

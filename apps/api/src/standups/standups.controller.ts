@@ -15,6 +15,7 @@ import { WorkspaceMembershipGuard } from '../common/guards/workspace-membership.
 import { Roles } from '../common/decorators/roles.decorator';
 import { SubmitStandupDto } from './dto/submit-standup.dto';
 import { EditStandupDto } from './dto/edit-standup.dto';
+import { StandupsQueryDto } from './dto/standups-query.dto';
 import type { RequestWithUser } from '../common/interfaces/request-with-user.interface';
 
 @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
@@ -68,7 +69,7 @@ export class StandupsController {
   @Get()
   async getStandups(
     @Param('workspaceId') workspaceId: string,
-    @Query('date') date: string, // YYYY-MM-DD
+    @Query() { date }: StandupsQueryDto,
   ) {
     return this.standupsService.getWorkspaceStandups(workspaceId, date);
   }

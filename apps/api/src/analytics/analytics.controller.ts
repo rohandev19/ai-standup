@@ -3,6 +3,7 @@ import { AnalyticsService } from './analytics.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { WorkspaceMembershipGuard } from '../common/guards/workspace-membership.guard';
 import { Roles } from '../common/decorators/roles.decorator';
+import { DaysQueryDto } from '../common/dto/days-query.dto';
 
 @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
 @Roles('OWNER', 'ADMIN') // Only Owner/Admin can see team analytics per tasks.md 10.1
@@ -13,19 +14,17 @@ export class AnalyticsController {
   @Get(':workspaceId/submission-rate')
   async getSubmissionRate(
     @Param('workspaceId') workspaceId: string,
-    @Query('days') days?: string,
+    @Query() { days }: DaysQueryDto,
   ) {
-    const daysInt = days ? parseInt(days, 10) : 30;
-    return this.analyticsService.getSubmissionRate(workspaceId, daysInt);
+    return this.analyticsService.getSubmissionRate(workspaceId, days);
   }
 
   @Get(':workspaceId/blocker-trend')
   async getBlockerTrend(
     @Param('workspaceId') workspaceId: string,
-    @Query('days') days?: string,
+    @Query() { days }: DaysQueryDto,
   ) {
-    const daysInt = days ? parseInt(days, 10) : 30;
-    return this.analyticsService.getBlockerTrend(workspaceId, daysInt);
+    return this.analyticsService.getBlockerTrend(workspaceId, days);
   }
 
   @Get(':workspaceId/member-streaks')

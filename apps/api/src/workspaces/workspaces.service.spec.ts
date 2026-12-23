@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { AiService } from '../ai/ai.service';
 import { Prisma } from '@prisma/client';
+import { UpdateOnboardingDto } from './dto/update-onboarding.dto';
 
 describe('WorkspacesService', () => {
   let service: WorkspacesService;
@@ -26,7 +27,14 @@ describe('WorkspacesService', () => {
         {
           provide: PrismaService,
           useValue: {
-            workspace: { findUnique: jest.fn(), update: jest.fn() },
+            workspace: {
+              findUnique: jest.fn(),
+              findUniqueOrThrow: jest.fn(),
+              update: jest.fn(),
+            },
+            standupEntry: { findMany: jest.fn(), count: jest.fn() },
+            aiSummary: { findMany: jest.fn(), count: jest.fn() },
+            weeklyDigest: { findMany: jest.fn(), count: jest.fn() },
             workspaceMember: {
               findUnique: jest.fn(),
               create: jest.fn(),
@@ -165,6 +173,110 @@ describe('WorkspacesService', () => {
       expect(inviteSpy).toHaveBeenCalledTimes(20);
       expect(result.length).toBe(20);
     });
+  });
+
+  describe('updateOnboarding', () => {
+    const current = {
+      standupWindowStart: '09:00',
+      standupWindowEnd: '11:00',
+      onboardingCompleted: true,
+    };
+    const save = (dto: UpdateOnboardingDto) =>
+      service.updateOnboarding('ws-1', dto, 'user-1');
+    beforeEach(() => {
+      (
+        prismaService.workspace.findUniqueOrThrow as jest.Mock
+      ).mockResolvedValue(current);
+    });
+
+    it('refuses a window that ends before it starts, also when only one side changes', async () => {
+      await expect(save({ standupWindowStart: '17:00' })).rejects.toThrow(
+        BadRequestException,
+      );
+      await expect(save({ standupWindowEnd: '9:00' })).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(prismaService.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('accepts hours without a leading zero', async () => {
+      await save({ standupWindowStart: '8:30', standupWindowEnd: '10:00' });
+      expect(prismaService.$transaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('getHistory', () => {
+    it('merges the three lists by date and reads no more rows than the page needs', async () => {
+      const row = (id: string, dateField: string, date: string) => ({
+        id,
+        [dateField]: new Date(date),
+        status: 'SUBMITTED',
+        submittedAt: new Date('2026-12-21T02:05:00Z'),
+        user: { name: 'Ana' },
+      });
+      const list = (model: any, rows: unknown[], count: number) => {
+        model.findMany.mockResolvedValue(rows);
+        model.count.mockResolvedValue(count);
+      };
+      (
+        prismaService.workspace.findUniqueOrThrow as jest.Mock
+      ).mockResolvedValue({ timezone: 'Asia/Jakarta' });
+      list(
+        prismaService.standupEntry,
+        [
+          row('a', 'standupDate', '2026-12-22'),
+          row('b', 'standupDate', '2026-12-21'),
+          row('c', 'standupDate', '2026-12-18'),
+        ],
+        40,
+      );
+      list(prismaService.aiSummary, [row('d', 'summaryDate', '2026-12-21')], 1);
+      list(
+        prismaService.weeklyDigest,
+        [row('e', 'weekEndDate', '2026-12-19')],
+        1,
+      );
+
+      const result = await service.getHistory('ws-1', { page: 2, limit: 2 });
+
+      expect(result.data.map((item) => item.id)).toEqual([
+        'summary_d',
+        'digest_e',
+      ]);
+      expect(result.meta).toEqual({
+        total: 42,
+        page: 2,
+        limit: 2,
+        totalPages: 21,
+      });
+      expect(prismaService.standupEntry.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ take: 4 }),
+      );
+
+      const first = await service.getHistory('ws-1', { page: 1, limit: 2 });
+      expect(first.data[0]).toMatchObject({ id: 'standup_a', time: '09:05' });
+    });
+  });
+
+  it('exports member text so that Excel does not run it as a formula', async () => {
+    jest
+      .spyOn(prismaService.workspace, 'findUnique')
+      .mockResolvedValue({ subscriptionTier: 'ENTERPRISE' } as any);
+    (prismaService.standupEntry.findMany as jest.Mock).mockResolvedValue([
+      {
+        standupDate: new Date('2026-12-21'),
+        status: 'LATE',
+        user: { name: 'Ana', email: 'ana@example.invalid' },
+        yesterdayText: '=HYPERLINK("http://x")',
+        todayText: 'fix, then ship',
+        blockerText: null,
+      },
+    ]);
+
+    const [, line] = (await service.exportEntriesCsv('ws-1')).split('\n');
+    expect(line).toBe(
+      '2026-12-21,"Ana","ana@example.invalid",LATE,"\'=HYPERLINK(""http://x"")","fix, then ship",',
+    );
   });
 
   describe('workspace admission', () => {
@@ -372,6 +484,26 @@ describe('WorkspacesService', () => {
             'admin-user-1',
           ),
         ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('should not let the OWNER step down without a successor', async () => {
+        jest
+          .spyOn(prismaService.workspaceMember, 'findUnique')
+          .mockResolvedValue({
+            id: 'owner-mem-1',
+            role: 'OWNER',
+            isActive: true,
+          } as any); // target and requester are the same person
+
+        await expect(
+          service.updateMemberRole(
+            'ws-1',
+            'owner-user-1',
+            'MEMBER',
+            'owner-user-1',
+          ),
+        ).rejects.toThrow(BadRequestException);
+        expect(prismaService.$transaction).not.toHaveBeenCalled();
       });
 
       it('should allow OWNER to transfer ownership and demote requester to ADMIN in transaction', async () => {

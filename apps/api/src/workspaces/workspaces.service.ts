@@ -14,7 +14,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { UpdateOnboardingDto } from './dto/update-onboarding.dto';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { AiService } from '../ai/ai.service';
-import { subDays } from 'date-fns';
+import { DateTime } from 'luxon';
 
 @Injectable()
 export class WorkspacesService {
@@ -73,27 +73,32 @@ export class WorkspacesService {
     const joinCode = crypto.randomBytes(4).toString('hex');
     const joinPassword = crypto.randomBytes(4).toString('hex');
 
-    return this.prisma.$transaction(async (tx) => {
-      const workspace = await tx.workspace.create({
-        data: {
-          name,
-          slug,
-          joinCode,
-          joinPassword,
-          members: {
-            create: {
-              userId: ownerId,
-              role: 'OWNER',
-            },
-          },
-          teams: {
-            create: {
-              name: 'General',
-            },
+    return this.prisma.workspace.create({
+      data: {
+        name,
+        slug,
+        joinCode,
+        joinPassword,
+        members: {
+          create: {
+            userId: ownerId,
+            role: 'OWNER',
           },
         },
-      });
-      return workspace;
+        teams: {
+          create: {
+            name: 'General',
+          },
+        },
+      },
+    });
+  }
+
+  /** Kept out of getMyWorkspaces: only people who may invite others get the room code. */
+  async getJoinCode(id: string) {
+    return this.prisma.workspace.findUniqueOrThrow({
+      where: { id },
+      select: { joinCode: true, joinPassword: true },
     });
   }
 
@@ -101,7 +106,24 @@ export class WorkspacesService {
     return this.prisma.workspace.findUnique({ where: { id } });
   }
 
-  async updateOnboarding(id: string, dto: UpdateOnboardingDto) {
+  async updateOnboarding(id: string, dto: UpdateOnboardingDto, userId: string) {
+    const current = await this.prisma.workspace.findUniqueOrThrow({
+      where: { id },
+      select: {
+        standupWindowStart: true,
+        standupWindowEnd: true,
+        onboardingCompleted: true,
+      },
+    });
+    const start = dto.standupWindowStart ?? current.standupWindowStart;
+    const end = dto.standupWindowEnd ?? current.standupWindowEnd;
+    // Padded because "9:00" is allowed too and would sort after "17:00"
+    if (start.padStart(5, '0') >= end.padStart(5, '0')) {
+      throw new BadRequestException(
+        'The standup window must end later than it starts, on the same day',
+      );
+    }
+
     return this.prisma.$transaction(async (tx) => {
       const workspace = await tx.workspace.update({
         where: { id },
@@ -111,11 +133,13 @@ export class WorkspacesService {
         },
       });
 
-      // Log the onboarding completion
       await tx.auditLog.create({
         data: {
           workspaceId: id,
-          action: 'workspace.onboarding_completed',
+          userId,
+          action: current.onboardingCompleted
+            ? 'workspace.settings_updated'
+            : 'workspace.onboarding_completed',
           metadataJson: JSON.parse(
             JSON.stringify(dto),
           ) as Prisma.InputJsonValue,
@@ -172,52 +196,47 @@ export class WorkspacesService {
       },
     });
 
-    if (existingInvite) {
-      await this.emailQueue.add('send-invite', {
-        email,
-        workspaceName: workspace.name,
-        token: existingInvite.token,
-        inviterName: inviter.name,
-      });
-      return { message: 'Invitation resent', inviteId: existingInvite.id };
-    }
-
-    const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7); // 7 days expiry
 
-    return this.prisma.$transaction(async (tx) => {
-      const invite = await tx.workspaceInvite.create({
-        data: {
-          workspaceId,
-          email,
-          token,
-          invitedById: inviterId,
-          expiresAt,
-        },
-      });
+    const invite =
+      existingInvite ??
+      (await this.prisma.$transaction(async (tx) => {
+        const created = await tx.workspaceInvite.create({
+          data: {
+            workspaceId,
+            email,
+            token: crypto.randomBytes(32).toString('hex'),
+            invitedById: inviterId,
+            expiresAt,
+          },
+        });
 
-      await tx.auditLog.create({
-        data: {
-          workspaceId,
-          userId: inviterId,
-          action: 'invite.sent',
-          entityType: 'WorkspaceInvite',
-          entityId: invite.id,
-          metadataJson: { email },
-        },
-      });
+        await tx.auditLog.create({
+          data: {
+            workspaceId,
+            userId: inviterId,
+            action: 'invite.sent',
+            entityType: 'WorkspaceInvite',
+            entityId: created.id,
+            metadataJson: { email },
+          },
+        });
+        return created;
+      }));
 
-      // Trigger Email Queue to send the invite link
-      await this.emailQueue.add('send-invite', {
-        email,
-        workspaceName: workspace.name,
-        token,
-        inviterName: inviter.name,
-      });
-
-      return { message: 'Invitation sent', inviteId: invite.id };
+    // After the commit: a slow queue must not hold the transaction open, and if it
+    // fails, inviting the same address again finds the saved invite and resends it.
+    await this.emailQueue.add('send-invite', {
+      email,
+      workspaceName: workspace.name,
+      token: invite.token,
+      inviterName: inviter.name,
     });
+    return {
+      message: existingInvite ? 'Invitation resent' : 'Invitation sent',
+      inviteId: invite.id,
+    };
   }
 
   async resendInvite(workspaceId: string, inviteId: string, inviterId: string) {
@@ -250,13 +269,12 @@ export class WorkspacesService {
     const newExpiresAt = new Date();
     newExpiresAt.setDate(newExpiresAt.getDate() + 7);
 
-    return this.prisma.$transaction(async (tx) => {
-      await tx.workspaceInvite.update({
+    await this.prisma.$transaction([
+      this.prisma.workspaceInvite.update({
         where: { id: invite.id },
         data: { token: newToken, expiresAt: newExpiresAt },
-      });
-
-      await tx.auditLog.create({
+      }),
+      this.prisma.auditLog.create({
         data: {
           workspaceId,
           userId: inviterId,
@@ -265,17 +283,16 @@ export class WorkspacesService {
           entityId: invite.id,
           metadataJson: { email: invite.email, resend: true },
         },
-      });
+      }),
+    ]);
 
-      await this.emailQueue.add('send-invite', {
-        email: invite.email,
-        workspaceName: workspace?.name,
-        token: newToken,
-        inviterName: inviter?.name,
-      });
-
-      return { message: 'Invitation resent', inviteId: invite.id };
+    await this.emailQueue.add('send-invite', {
+      email: invite.email,
+      workspaceName: workspace?.name,
+      token: newToken,
+      inviterName: inviter?.name,
     });
+    return { message: 'Invitation resent', inviteId: invite.id };
   }
 
   async bulkInviteMembers(
@@ -385,97 +402,81 @@ export class WorkspacesService {
     );
 
     if (member) {
-      this.eventEmitter.emit('workspace.member_joined', {
-        workspaceId,
-        member,
-      });
+      this.eventEmitter.emit('member.joined', { workspaceId, member });
     }
     return { message: 'Successfully joined workspace', workspaceId };
   }
 
+  private dateFilter(startDate?: string, endDate?: string) {
+    return {
+      ...(startDate && { gte: new Date(startDate) }),
+      ...(endDate && { lte: new Date(endDate) }),
+    };
+  }
+
   async getHistory(workspaceId: string, query: HistoryQueryDto) {
-    const { startDate, endDate, userId, keyword, page = 1, limit = 20 } = query;
+    const { startDate, endDate, userId, keyword, page, limit } = query;
     const skip = (page - 1) * limit;
+    // The page is cut from three merged lists, so no list can add more rows than this.
+    const take = skip + limit;
 
-    const dateFilter: Prisma.DateTimeFilter = {};
-    if (startDate) dateFilter.gte = new Date(startDate);
-    if (endDate) dateFilter.lte = new Date(endDate);
+    const dateFilter = this.dateFilter(startDate, endDate);
+    const matches = keyword && {
+      contains: keyword,
+      mode: Prisma.QueryMode.insensitive,
+    };
 
-    const userFilter = userId && userId !== 'All Members' ? { userId } : {};
-
-    const keywordFilterStandup: Prisma.StandupEntryWhereInput = keyword
-      ? {
-          OR: [
-            {
-              yesterdayText: {
-                contains: keyword,
-                mode: Prisma.QueryMode.insensitive,
-              },
-            },
-            {
-              todayText: {
-                contains: keyword,
-                mode: Prisma.QueryMode.insensitive,
-              },
-            },
-            {
-              blockerText: {
-                contains: keyword,
-                mode: Prisma.QueryMode.insensitive,
-              },
-            },
-          ],
-        }
-      : {};
-
-    const keywordFilterSummary: Prisma.AiSummaryWhereInput = keyword
-      ? {
-          content: { contains: keyword, mode: Prisma.QueryMode.insensitive },
-        }
-      : {};
-
-    const keywordFilterDigest: Prisma.WeeklyDigestWhereInput = keyword
-      ? {
-          content: { contains: keyword, mode: Prisma.QueryMode.insensitive },
-        }
-      : {};
-
-    const [standups, dailySummaries, weeklyDigests] = await Promise.all([
-      this.prisma.standupEntry.findMany({
-        where: {
-          workspaceId,
-          ...(Object.keys(dateFilter).length > 0 && {
-            standupDate: dateFilter,
-          }),
-          ...userFilter,
-          ...keywordFilterStandup,
-        },
-        include: { user: { select: { name: true, avatarUrl: true } } },
-        orderBy: { standupDate: 'desc' },
+    const standupWhere: Prisma.StandupEntryWhereInput = {
+      workspaceId,
+      standupDate: dateFilter,
+      ...(userId && { userId }),
+      ...(matches && {
+        OR: [
+          { yesterdayText: matches },
+          { todayText: matches },
+          { blockerText: matches },
+        ],
       }),
+    };
+    const summaryWhere: Prisma.AiSummaryWhereInput = {
+      workspaceId,
+      summaryDate: dateFilter,
+      ...(matches && { content: matches }),
+    };
+    const digestWhere: Prisma.WeeklyDigestWhereInput = {
+      workspaceId,
+      weekEndDate: dateFilter,
+      ...(matches && { content: matches }),
+    };
 
-      this.prisma.aiSummary.findMany({
-        where: {
-          workspaceId,
-          ...(Object.keys(dateFilter).length > 0 && {
-            summaryDate: dateFilter,
-          }),
-          ...keywordFilterSummary,
-        },
-        orderBy: { summaryDate: 'desc' },
-      }),
-
-      this.prisma.weeklyDigest.findMany({
-        where: {
-          workspaceId,
-          ...(Object.keys(dateFilter).length > 0 && {
-            weekEndDate: dateFilter,
-          }),
-          ...keywordFilterDigest,
-        },
-        orderBy: { weekEndDate: 'desc' },
-      }),
-    ]);
+    // The id keeps rows of the same day in one fixed order, so none repeats on the next page.
+    const [workspace, standups, dailySummaries, weeklyDigests, ...counts] =
+      await Promise.all([
+        this.prisma.workspace.findUniqueOrThrow({
+          where: { id: workspaceId },
+          select: { timezone: true },
+        }),
+        this.prisma.standupEntry.findMany({
+          where: standupWhere,
+          include: { user: { select: { name: true } } },
+          orderBy: [{ standupDate: 'desc' }, { id: 'asc' }],
+          take,
+        }),
+        this.prisma.aiSummary.findMany({
+          where: summaryWhere,
+          orderBy: [{ summaryDate: 'desc' }, { id: 'asc' }],
+          take,
+        }),
+        this.prisma.weeklyDigest.findMany({
+          where: digestWhere,
+          orderBy: [{ weekEndDate: 'desc' }, { id: 'asc' }],
+          take,
+        }),
+        this.prisma.standupEntry.count({ where: standupWhere }),
+        this.prisma.aiSummary.count({ where: summaryWhere }),
+        this.prisma.weeklyDigest.count({ where: digestWhere }),
+      ]);
+    const total = counts.reduce((sum, count) => sum + count, 0);
 
     // Map and interleave them
     const combined = [
@@ -483,10 +484,13 @@ export class WorkspacesService {
         id: `standup_${s.id}`,
         type: 'standup',
         date: s.standupDate.toISOString().split('T')[0],
-        member: s.user?.name || 'Unknown',
-        time: s.submittedAt
-          ? s.submittedAt.toTimeString().split(' ')[0].substring(0, 5)
-          : '00:00',
+        member: s.user.name,
+        time:
+          s.submittedAt && s.status !== 'MISSED'
+            ? DateTime.fromJSDate(s.submittedAt)
+                .setZone(workspace.timezone)
+                .toFormat('HH:mm')
+            : null,
         status: s.status.toLowerCase(),
         yesterday: s.yesterdayText,
         today: s.todayText,
@@ -526,18 +530,25 @@ export class WorkspacesService {
       (a, b) => b.originalDate.getTime() - a.originalDate.getTime(),
     );
 
-    // Paginate manually since we combined multiple tables
-    const paginated = combined.slice(skip, skip + limit);
-
     return {
-      data: paginated,
-      meta: {
-        total: combined.length,
-        page,
-        limit,
-        totalPages: Math.ceil(combined.length / limit),
-      },
+      data: combined.slice(skip, take),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
+  }
+
+  private async requireExportTier(workspaceId: string) {
+    const workspace = await this.findWorkspaceById(workspaceId);
+    if (workspace?.subscriptionTier !== 'ENTERPRISE') {
+      throw new BadRequestException(
+        'Export features are only available on the ENTERPRISE tier.',
+      );
+    }
+  }
+
+  /** Members write this text, so a leading = + - @ must not run as a formula in Excel. */
+  private csvCell(text: string | null | undefined) {
+    if (!text) return '';
+    return `"${text.replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""')}"`;
   }
 
   async exportEntriesCsv(
@@ -545,33 +556,29 @@ export class WorkspacesService {
     startDate?: string,
     endDate?: string,
   ) {
-    const workspace = await this.findWorkspaceById(workspaceId);
-    if (workspace?.subscriptionTier !== 'ENTERPRISE') {
-      throw new BadRequestException(
-        'Export features are only available on the ENTERPRISE tier.',
-      );
-    }
-
-    const dateFilter: Prisma.DateTimeFilter = {};
-    if (startDate) dateFilter.gte = new Date(startDate);
-    if (endDate) dateFilter.lte = new Date(endDate);
+    await this.requireExportTier(workspaceId);
 
     const entries = await this.prisma.standupEntry.findMany({
       where: {
         workspaceId,
-        ...(Object.keys(dateFilter).length > 0 && { standupDate: dateFilter }),
+        standupDate: this.dateFilter(startDate, endDate),
       },
       include: { user: { select: { name: true, email: true } } },
       orderBy: { standupDate: 'desc' },
     });
 
-    // Generate CSV string
     const header = 'Date,Name,Email,Status,Yesterday,Today,Blocker\n';
-    const rows = entries.map((e) => {
-      const escape = (text: string | null | undefined) =>
-        text ? `"${text.replace(/"/g, '""')}"` : '';
-      return `${e.standupDate.toISOString().split('T')[0]},${escape(e.user.name)},${escape(e.user.email)},${e.status},${escape(e.yesterdayText)},${escape(e.todayText)},${escape(e.blockerText)}`;
-    });
+    const rows = entries.map((e) =>
+      [
+        e.standupDate.toISOString().split('T')[0],
+        this.csvCell(e.user.name),
+        this.csvCell(e.user.email),
+        e.status,
+        this.csvCell(e.yesterdayText),
+        this.csvCell(e.todayText),
+        this.csvCell(e.blockerText),
+      ].join(','),
+    );
 
     return header + rows.join('\n');
   }
@@ -581,39 +588,34 @@ export class WorkspacesService {
     startDate?: string,
     endDate?: string,
   ) {
-    const workspace = await this.findWorkspaceById(workspaceId);
-    if (workspace?.subscriptionTier !== 'ENTERPRISE') {
-      throw new BadRequestException(
-        'Export features are only available on the ENTERPRISE tier.',
-      );
-    }
-
-    const dateFilter: Prisma.DateTimeFilter = {};
-    if (startDate) dateFilter.gte = new Date(startDate);
-    if (endDate) dateFilter.lte = new Date(endDate);
+    await this.requireExportTier(workspaceId);
 
     const summaries = await this.prisma.aiSummary.findMany({
       where: {
         workspaceId,
-        ...(Object.keys(dateFilter).length > 0 && { summaryDate: dateFilter }),
+        summaryDate: this.dateFilter(startDate, endDate),
       },
       orderBy: { summaryDate: 'desc' },
     });
 
     const header =
       'Date,Entries Count,Blockers Count,Submission Rate,Content\n';
-    const rows = summaries.map((s) => {
-      const escape = (text: string | null | undefined) =>
-        text ? `"${text.replace(/"/g, '""')}"` : '';
-      return `${s.summaryDate.toISOString().split('T')[0]},${s.entryCount || 0},${s.blockerCount || 0},${s.submissionRate || 0},${escape(s.content)}`;
-    });
+    const rows = summaries.map((s) =>
+      [
+        s.summaryDate.toISOString().split('T')[0],
+        s.entryCount,
+        s.blockerCount,
+        s.submissionRate,
+        this.csvCell(s.content),
+      ].join(','),
+    );
 
     return header + rows.join('\n');
   }
 
   async joinWorkspace(token: string, userId: string) {
-    const { membership, accepted } = await this.withMembershipTransaction(
-      async (tx) => {
+    const { membership, member, accepted } =
+      await this.withMembershipTransaction(async (tx) => {
         const invite = await tx.workspaceInvite.findUnique({
           where: { token },
         });
@@ -679,6 +681,7 @@ export class WorkspacesService {
         });
         return {
           membership,
+          member: { id: user.id, name: user.name, avatarUrl: user.avatarUrl },
           accepted: {
             workspaceId,
             userId,
@@ -688,10 +691,13 @@ export class WorkspacesService {
             inviterEmail: inviter?.email,
           },
         };
-      },
-    );
+      });
 
     this.eventEmitter.emit('invite.accepted', accepted);
+    this.eventEmitter.emit('member.joined', {
+      workspaceId: accepted.workspaceId,
+      member,
+    });
     return membership;
   }
 
@@ -737,6 +743,12 @@ export class WorkspacesService {
           'Only the workspace owner can transfer or modify owner privileges',
         );
       }
+    }
+    // A workspace has one owner, so losing that role without a successor locks it for good.
+    if (member.role === 'OWNER' && newRole !== 'OWNER') {
+      throw new BadRequestException(
+        'Make another member the owner first; that also ends your own ownership',
+      );
     }
 
     return this.prisma.$transaction(async (tx) => {
@@ -822,11 +834,7 @@ export class WorkspacesService {
     return removed;
   }
 
-  async getActivityLog(
-    workspaceId: string,
-    page: number = 1,
-    limit: number = 20,
-  ) {
+  async getActivityLog(workspaceId: string, page: number, limit: number) {
     const skip = (page - 1) * limit;
 
     const [data, total] = await Promise.all([
@@ -916,13 +924,13 @@ export class WorkspacesService {
     days: number,
   ): Promise<{ answer: string }> {
     // 1. Fetch standups for the last `days`
-    const startDate = subDays(new Date(), days);
+    const startDate = DateTime.utc().minus({ days }).toJSDate();
 
     const standups = await this.prisma.standupEntry.findMany({
       where: {
         workspaceId,
         standupDate: { gte: startDate },
-        status: { in: ['SUBMITTED', 'LATE'] },
+        status: { not: 'MISSED' },
       },
       include: {
         user: {

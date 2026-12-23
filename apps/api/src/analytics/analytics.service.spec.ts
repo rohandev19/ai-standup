@@ -6,8 +6,9 @@ describe('AnalyticsService', () => {
   const workspaceId = 'workspace-1';
   const cutoff = new Date(2026, 9, 31, 12);
   const prisma = {
-    workspaceMember: { findMany: jest.fn(), count: jest.fn() },
-    standupEntry: { count: jest.fn() },
+    workspace: { findUniqueOrThrow: jest.fn() },
+    workspaceMember: { findMany: jest.fn() },
+    standupEntry: { groupBy: jest.fn() },
     blockerFlag: { groupBy: jest.fn() },
   };
   const service = new AnalyticsService(prisma as unknown as PrismaService);
@@ -30,10 +31,10 @@ describe('AnalyticsService', () => {
           avatarUrl: null,
           standupEntries: [
             StandupStatus.MISSED,
+            StandupStatus.MISSED,
+            StandupStatus.MISSED,
             StandupStatus.PENDING_AI,
             StandupStatus.MISSED,
-            StandupStatus.MISSED,
-            StandupStatus.SUBMITTED,
           ].map((status) => ({ status })),
         },
       },
@@ -46,6 +47,9 @@ describe('AnalyticsService', () => {
             StandupStatus.SUBMITTED,
             StandupStatus.LATE,
             StandupStatus.MISSED,
+            StandupStatus.SUBMITTED, // before the miss, so not part of the streak
+            StandupStatus.MISSED,
+            StandupStatus.MISSED, // three misses, but not in a row
           ].map((status) => ({ status })),
         },
       },
@@ -63,7 +67,7 @@ describe('AnalyticsService', () => {
         avatarUrl: '/avatar.png',
         currentStreak: 2,
         needsAttention: false,
-        totalMissed30d: 1,
+        totalMissed30d: 3,
       },
       {
         userId: 'missed',
@@ -71,7 +75,7 @@ describe('AnalyticsService', () => {
         avatarUrl: null,
         currentStreak: 0,
         needsAttention: true,
-        totalMissed30d: 3,
+        totalMissed30d: 4,
       },
       {
         userId: 'new',
@@ -94,13 +98,37 @@ describe('AnalyticsService', () => {
             standupEntries: {
               where: { workspaceId, standupDate: { gte: cutoff } },
               orderBy: { standupDate: 'desc' },
-              take: 10,
               select: { status: true },
             },
           },
         },
       },
     });
+  });
+
+  it('measures each day against its own entries, and today against the whole team', async () => {
+    const day = (date: string, status: StandupStatus, count: number) => ({
+      standupDate: new Date(date),
+      status,
+      _count: { _all: count },
+    });
+    prisma.workspace.findUniqueOrThrow.mockResolvedValue({
+      timezone: 'UTC',
+      _count: { members: 10 },
+    });
+    prisma.standupEntry.groupBy.mockResolvedValue([
+      day('2026-11-30', StandupStatus.SUBMITTED, 4), // today, window still open
+      day('2026-11-26', StandupStatus.SUBMITTED, 2), // the team had 4 people then
+      day('2026-11-26', StandupStatus.LATE, 1),
+      day('2026-11-26', StandupStatus.MISSED, 1),
+      day('2026-11-27', StandupStatus.MISSED, 4),
+    ]);
+
+    await expect(service.getSubmissionRate(workspaceId)).resolves.toEqual([
+      { date: '2026-11-26', rate: 75 },
+      { date: '2026-11-27', rate: 0 },
+      { date: '2026-11-30', rate: 40 },
+    ]);
   });
 
   it.each([
@@ -110,8 +138,11 @@ describe('AnalyticsService', () => {
   ])(
     'calculates health with $resolved resolved and $unresolved unresolved blockers',
     async ({ resolved, unresolved, resolutionRate, score }) => {
-      prisma.workspaceMember.count.mockResolvedValue(1);
-      prisma.standupEntry.count.mockResolvedValue(11);
+      prisma.standupEntry.groupBy.mockResolvedValue([
+        { status: StandupStatus.SUBMITTED, _count: { _all: 2 } },
+        { status: StandupStatus.LATE, _count: { _all: 1 } },
+        { status: StandupStatus.MISSED, _count: { _all: 3 } },
+      ]);
       prisma.blockerFlag.groupBy.mockResolvedValue(
         [
           { isResolved: true, _count: { _all: resolved } },

@@ -70,7 +70,6 @@ describe('SummariesController', () => {
 
       expect(summariesService.dispatchDailySummaryJob).toHaveBeenCalledWith(
         'ws-1',
-        expect.any(Date),
       );
       expect(result).toBe(true);
     });
@@ -131,7 +130,6 @@ describe('SummariesController', () => {
 
       expect(summariesService.dispatchWeeklyDigestJob).toHaveBeenCalledWith(
         'ws-2',
-        expect.any(Date),
       );
       expect(result).toBe(true);
     });

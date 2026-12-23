@@ -79,6 +79,23 @@ describe('WorkspaceMembershipGuard', () => {
     });
   });
 
+  it('still answers 403 when the audit entry cannot be saved (unknown workspace id)', async () => {
+    const context = createMockContext({
+      user: { id: 'user-1' },
+      params: { workspaceId: 'no-such-workspace' },
+    });
+    (prisma.workspaceMember.findUnique as jest.Mock).mockResolvedValueOnce(
+      null,
+    );
+    (prisma.auditLog.create as jest.Mock).mockRejectedValueOnce(
+      new Error('Foreign key constraint violated'),
+    );
+
+    await expect(guard.canActivate(context)).rejects.toThrow(
+      ForbiddenException,
+    );
+  });
+
   it('should throw ForbiddenException if member is inactive', async () => {
     const context = createMockContext({
       user: { id: 'user-1' },

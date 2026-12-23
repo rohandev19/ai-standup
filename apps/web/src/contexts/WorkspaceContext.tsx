@@ -9,8 +9,6 @@ export interface Workspace {
   slug: string;
   members: { role: string }[];
   onboardingCompleted?: boolean;
-  joinCode?: string;
-  joinPassword?: string;
   standupWindowStart?: string;
   standupWindowEnd?: string;
   workingDays?: number[];

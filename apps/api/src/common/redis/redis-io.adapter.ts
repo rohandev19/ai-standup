@@ -3,6 +3,7 @@ import { ServerOptions } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Redis } from 'ioredis';
 import { INestApplicationContext } from '@nestjs/common';
+import { redisTls } from './redis-tls';
 
 export class RedisIoAdapter extends IoAdapter {
   private adapterConstructor!: ReturnType<typeof createAdapter>;
@@ -26,10 +27,7 @@ export class RedisIoAdapter extends IoAdapter {
     if (redisUrl) {
       this.pubClient = new Redis(redisUrl, {
         connectTimeout: 3000,
-        tls:
-          redisUrl.startsWith('rediss://') || redisUrl.includes('upstash')
-            ? { rejectUnauthorized: false }
-            : undefined,
+        tls: redisTls(),
       });
     } else {
       this.pubClient = new Redis({
@@ -37,10 +35,7 @@ export class RedisIoAdapter extends IoAdapter {
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
         password: process.env.REDIS_PASSWORD || undefined,
         connectTimeout: 3000,
-        tls:
-          process.env.REDIS_HOST && process.env.REDIS_HOST !== 'localhost'
-            ? { rejectUnauthorized: false }
-            : undefined,
+        tls: redisTls(),
       });
     }
 

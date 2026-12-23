@@ -22,8 +22,8 @@ interface HistoryItem {
     entryCount?: number;
     blockerCount?: number;
     submissionRate?: number;
-    entries?: number;
-    rate?: number;
+    totalEntries?: number;
+    avgSubmissionRate?: number;
   };
   blockers?: string[];
   blocker?: string;
@@ -39,7 +39,8 @@ export default function HistoryPage() {
   const [meta, setMeta] = useState<{ total: number; page: number; limit: number; totalPages: number; }>({ total: 0, page: 1, limit: 20, totalPages: 1 });
   
   const [search, setSearch] = useState('');
-  const [memberFilter, setMemberFilter] = useState('All Members');
+  const [keyword, setKeyword] = useState('');
+  const [memberId, setMemberId] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   
@@ -62,53 +63,47 @@ export default function HistoryPage() {
   }, [activeWorkspace]);
 
   // Debounce search so we don't spam API
-  const debouncedSearch = React.useMemo(
-    () => debounce((q: string, mFilter: string, sDate: string, eDate: string) => {
-      fetchHistory(1, q, mFilter, sDate, eDate);
+  const applyKeyword = React.useMemo(
+    () => debounce((value: string) => {
+      setKeyword(value);
+      setMeta(m => ({ ...m, page: 1 }));
     }, 500),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
 
-  useEffect(() => {
-    return () => {
-      debouncedSearch.cancel();
-    };
-  }, [debouncedSearch]);
+  useEffect(() => () => applyKeyword.cancel(), [applyKeyword]);
 
-  const fetchHistory = async (page: number, keyword: string, member: string, start: string, end: string) => {
+  useEffect(() => {
     if (!activeWorkspace) return;
-    setIsLoading(true);
-    try {
-      const params = new URLSearchParams();
-      params.append('page', page.toString());
-      if (keyword) params.append('keyword', keyword);
-      if (member && member !== 'All Members') {
-        const selectedMember = members.find(m => m.user.name === member);
-        if (selectedMember) params.append('userId', selectedMember.userId);
+    let ignore = false; // a slow answer to older filters must not replace a newer one
+    const fetchHistory = async () => {
+      setIsLoading(true);
+      try {
+        const params = new URLSearchParams({ page: meta.page.toString() });
+        if (keyword) params.append('keyword', keyword);
+        if (memberId) params.append('userId', memberId);
+        if (startDate) params.append('startDate', startDate);
+        if (endDate) params.append('endDate', endDate);
+
+        const res = await api(`/workspaces/${activeWorkspace.id}/history?${params.toString()}`);
+        if (ignore) return;
+        setData(res.data.data);
+        setMeta(res.data.meta);
+      } catch (err) {
+        console.error('Failed to fetch history', err);
+      } finally {
+        if (!ignore) setIsLoading(false);
       }
-      if (start) params.append('startDate', start);
-      if (end) params.append('endDate', end);
-
-      const res = await api(`/workspaces/${activeWorkspace.id}/history?${params.toString()}`);
-      setData(res.data.data);
-      setMeta(res.data.meta);
-    } catch (err) {
-      console.error('Failed to fetch history', err);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!activeWorkspace) return;
-    fetchHistory(meta.page, search, memberFilter, startDate, endDate);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeWorkspace, meta.page, memberFilter, startDate, endDate]);
+    };
+    fetchHistory();
+    return () => {
+      ignore = true;
+    };
+  }, [activeWorkspace, meta.page, keyword, memberId, startDate, endDate]);
 
   const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setSearch(e.target.value);
-    debouncedSearch(e.target.value, memberFilter, startDate, endDate);
+    applyKeyword(e.target.value);
   };
 
   const handleExport = async (type: 'entries' | 'summaries') => {
@@ -182,11 +177,11 @@ export default function HistoryPage() {
 
         <select
           className={styles.filterSelect}
-          value={memberFilter}
-          onChange={(e) => { setMemberFilter(e.target.value); setMeta(m => ({ ...m, page: 1 })); }}
+          value={memberId}
+          onChange={(e) => { setMemberId(e.target.value); setMeta(m => ({ ...m, page: 1 })); }}
         >
-          <option value="All Members">All Members</option>
-          {members.map(m => <option key={m.userId} value={m.user.name}>{m.user.name}</option>)}
+          <option value="">All Members</option>
+          {members.map(m => <option key={m.userId} value={m.userId}>{m.user.name}</option>)}
         </select>
 
         <Input
@@ -213,11 +208,13 @@ export default function HistoryPage() {
           description="Try adjusting your search or filter criteria."
           actionLabel="Clear filters"
           onAction={() => { 
+            applyKeyword.cancel();
             setSearch(''); 
-            setMemberFilter('All Members');
+            setKeyword('');
+            setMemberId('');
             setStartDate('');
             setEndDate('');
-            fetchHistory(1, '', 'All Members', '', '');
+            setMeta(m => ({ ...m, page: 1 }));
           }}
         />
       ) : (
@@ -237,7 +234,7 @@ export default function HistoryPage() {
                       <div className={styles.summaryHeader}>
                         <Badge variant="info">Weekly Digest</Badge>
                         <div className={styles.summaryMeta}>
-                          {item.metadata?.entries || 0} members • {item.metadata?.rate || 0}% participation
+                          {item.metadata?.totalEntries || 0} entries • {item.metadata?.avgSubmissionRate || 0}% participation
                         </div>
                       </div>
                       <p className={styles.summaryText}>{item.content}</p>

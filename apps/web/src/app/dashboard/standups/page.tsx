@@ -36,19 +36,14 @@ export default function StandupsPage() {
     fetchMyStandups();
   }, [activeWorkspace]);
 
-  const getDateLabel = (dateStr: string) => {
-    const date = new Date(dateStr);
-    const today = new Date();
-    const yesterday = new Date(today);
-    yesterday.setDate(yesterday.getDate() - 1);
+  // standupDate is a calendar day in the workspace's time zone, sent as midnight UTC
+  const getDateLabel = (standupDate: string) => {
+    const today = new Date().toLocaleDateString('sv-SE', { timeZone: activeWorkspace?.timezone }); // YYYY-MM-DD
+    const daysAgo = Math.round((Date.parse(today) - Date.parse(standupDate)) / (1000 * 60 * 60 * 24));
 
-    if (date.toDateString() === today.toDateString()) return 'Today';
-    if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
-    
-    // Calculate days ago
-    const diffTime = Math.abs(today.getTime() - date.getTime());
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-    return `${diffDays} days ago`;
+    if (daysAgo === 0) return 'Today';
+    if (daysAgo === 1) return 'Yesterday';
+    return `${daysAgo} days ago`;
   };
 
   if (!activeWorkspace) return null;
@@ -77,7 +72,7 @@ export default function StandupsPage() {
                 <span style={{ fontWeight: 600 }}>
                   {getDateLabel(entry.standupDate)}
                   <span style={{ marginLeft: '0.5rem', fontSize: '0.875rem', color: 'var(--text-secondary)', fontWeight: 'normal' }}>
-                    ({new Date(entry.standupDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })})
+                    ({new Date(entry.standupDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })})
                   </span>
                 </span>
                 <span style={{ fontSize: '0.875rem', color: 'var(--text-secondary)' }}>

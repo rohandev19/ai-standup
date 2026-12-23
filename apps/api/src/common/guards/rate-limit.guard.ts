@@ -29,7 +29,9 @@ export class RateLimitGuard implements CanActivate {
     try {
       const currentCount = await this.redisService.incr(key);
 
-      if (currentCount === 1) {
+      // Set again on the first blocked request: if the first EXPIRE was lost, the
+      // counter would never reset and this IP would stay blocked for good.
+      if (currentCount === 1 || currentCount === maxRequests + 1) {
         await this.redisService.expire(key, windowSeconds);
       }
 

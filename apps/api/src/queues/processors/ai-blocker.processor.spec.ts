@@ -1,96 +1,78 @@
-import { Test, TestingModule } from '@nestjs/testing';
 import { AiBlockerProcessor } from './ai-blocker.processor';
-import { AiService } from '../../ai/ai.service';
-import { PrismaService } from '../../common/prisma/prisma.service';
-import { EventsGateway } from '../../events/events.gateway';
-import { NotificationsService } from '../../notifications/notifications.service';
-import { getQueueToken } from '@nestjs/bullmq';
 
 describe('AiBlockerProcessor', () => {
-  let processor: AiBlockerProcessor;
-  let aiService: AiService;
-  let prismaService: PrismaService;
+  const ai = { extractBlockers: jest.fn() };
+  const prisma = {
+    standupEntry: { findUnique: jest.fn() },
+    blockerFlag: { upsert: jest.fn() },
+  };
+  const gateway = { broadcastToWorkspace: jest.fn() };
+  const notifications = { notifyAdmins: jest.fn() };
+  const processor = new AiBlockerProcessor(
+    prisma as any,
+    ai as any,
+    gateway as any,
+    notifications as any,
+  );
+  const run = () =>
+    processor.process({
+      id: 'job-1',
+      data: { standupId: 'se-1', blockerText: 'I am stuck' },
+    } as any);
 
-  beforeEach(async () => {
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        AiBlockerProcessor,
-        {
-          provide: AiService,
-          useValue: {
-            extractBlockers: jest.fn(),
-          },
-        },
-        {
-          provide: PrismaService,
-          useValue: {
-            workspace: { findUnique: jest.fn() },
-            standupEntry: { findMany: jest.fn(), findUnique: jest.fn() },
-            aiBlockerInfo: { create: jest.fn() },
-            blockerFlag: { create: jest.fn() },
-            $transaction: jest.fn(async (cb) => {
-              // Create a mock transaction object that has the methods the callback expects
-              const tx = {
-                blockerFlag: { create: jest.fn() },
-                aiBlockerInfo: { create: jest.fn() },
-                standupEntry: { update: jest.fn() },
-              };
-              return cb(tx);
-            }),
-          },
-        },
-        {
-          provide: EventsGateway,
-          useValue: { broadcastToWorkspace: jest.fn() },
-        },
-        {
-          provide: NotificationsService,
-          useValue: { createNotification: jest.fn() },
-        },
-        {
-          provide: getQueueToken('email'),
-          useValue: { add: jest.fn() },
-        },
-      ],
-    }).compile();
-
-    processor = module.get<AiBlockerProcessor>(AiBlockerProcessor);
-    aiService = module.get<AiService>(AiService);
-    prismaService = module.get<PrismaService>(PrismaService);
+  beforeEach(() => {
+    jest.resetAllMocks();
+    prisma.standupEntry.findUnique.mockResolvedValue({
+      workspaceId: 'ws-1',
+      blockerText: 'I am stuck',
+    });
+    prisma.blockerFlag.upsert.mockImplementation(({ update }) =>
+      Promise.resolve({ id: 'flag-1', ...update }),
+    );
   });
 
-  describe('process', () => {
-    it('stops after 3 attempts and applies graceful fallback', async () => {
-      // Mock failure in AI extractBlockers
-      jest
-        .spyOn(aiService, 'extractBlockers')
-        .mockRejectedValue(new Error('AI Failed'));
+  it.each([
+    ['HIGH', 1],
+    ['MEDIUM', 0],
+  ])(
+    'saves a %s rating, refreshes dashboards and alerts admins %i time(s)',
+    async (severity, alerts) => {
+      ai.extractBlockers.mockResolvedValue({
+        severity,
+        reason: 'x'.repeat(600), // the column holds 500
+      });
 
-      jest
-        .spyOn(prismaService.workspace, 'findUnique')
-        .mockResolvedValue({ id: 'ws-1', name: 'WS' } as any);
-      jest.spyOn(prismaService.standupEntry, 'findMany').mockResolvedValue([
-        { id: '1', content: 'Did X' },
-        { id: '2', content: 'Blocked by Y' },
-      ] as any);
+      await run();
 
-      const mockJob = {
-        name: 'process-blocker',
-        data: {
-          standupId: 'se-1',
-          blockerText: 'I am stuck',
-          workspaceId: 'ws-1',
-        },
-        attemptsMade: 3, // Current attempt is 3
-        opts: { attempts: 3 },
-      } as any;
+      expect(prisma.blockerFlag.upsert.mock.calls[0][0].update).toEqual({
+        severity,
+        reason: 'x'.repeat(500),
+      });
+      expect(gateway.broadcastToWorkspace).toHaveBeenCalledWith(
+        'ws-1',
+        'blocker_alert',
+        expect.objectContaining({ severity }),
+      );
+      expect(notifications.notifyAdmins).toHaveBeenCalledTimes(alerts);
+    },
+  );
 
-      // Because attemptsMade >= opts.attempts, it should trigger fallback
-      await processor.process(mockJob);
+  it('lets BullMQ retry when the AI is unreachable', async () => {
+    ai.extractBlockers.mockRejectedValue(new Error('AI Failed'));
+    await expect(run()).rejects.toThrow('AI Failed');
+  });
 
-      // The fallback should insert LOW severity blockers directly for all users with blockerText
-      // Since it's inside a transaction, we check if $transaction was called
-      expect(prismaService.$transaction).toHaveBeenCalled();
-    });
+  it.each([
+    ['the text was edited', { workspaceId: 'ws-1', blockerText: 'Other' }],
+    ['the blocker was cleared', { workspaceId: 'ws-1', blockerText: null }],
+    ['the standup is gone', null],
+  ])('drops an old rating when %s', async (_why, entry) => {
+    ai.extractBlockers.mockResolvedValue({ severity: 'HIGH', reason: 'old' });
+    prisma.standupEntry.findUnique.mockResolvedValue(entry);
+
+    await run();
+
+    expect(prisma.blockerFlag.upsert).not.toHaveBeenCalled();
+    expect(notifications.notifyAdmins).not.toHaveBeenCalled();
   });
 });

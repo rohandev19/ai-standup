@@ -25,6 +25,9 @@ import { UpdateOnboardingDto } from './dto/update-onboarding.dto';
 import { JoinWorkspaceDto } from './dto/join-workspace.dto';
 import { JoinWithCodeDto } from './dto/join-with-code.dto';
 import { HistoryQueryDto } from './dto/history-query.dto';
+import { AskAiDto } from './dto/ask-ai.dto';
+import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
+import { PageQueryDto } from '../common/dto/page-query.dto';
 import type { RequestWithUser } from '../common/interfaces/request-with-user.interface';
 import { RateLimitGuard } from '../common/guards/rate-limit.guard';
 
@@ -35,8 +38,12 @@ export class WorkspacesController {
 
   constructor(private readonly workspacesService: WorkspacesService) {}
 
-  private enforceExportRateLimit(workspaceId: string, type: string) {
-    const key = `${workspaceId}_${type}`;
+  private async sendExport(
+    res: Response,
+    key: string,
+    fileName: string,
+    buildCsv: () => Promise<string>,
+  ) {
     const now = Date.now();
     const lastExport = this.exportRateLimit.get(key);
 
@@ -47,7 +54,11 @@ export class WorkspacesController {
       );
     }
 
-    this.exportRateLimit.set(key, now);
+    const csv = await buildCsv();
+    this.exportRateLimit.set(key, now); // a refused export does not use up the turn
+    res.header('Content-Type', 'text/csv');
+    res.attachment(fileName);
+    return res.send(csv);
   }
 
   @Get()
@@ -113,9 +124,21 @@ export class WorkspacesController {
   @Patch(':id/onboarding')
   async updateOnboarding(
     @Param('id') workspaceId: string,
+    @Req() req: RequestWithUser,
     @Body() dto: UpdateOnboardingDto,
   ) {
-    return this.workspacesService.updateOnboarding(workspaceId, dto);
+    return this.workspacesService.updateOnboarding(
+      workspaceId,
+      dto,
+      req.user.id,
+    );
+  }
+
+  @UseGuards(WorkspaceMembershipGuard)
+  @Roles('OWNER', 'ADMIN')
+  @Get(':id/join-code')
+  async getJoinCode(@Param('id') workspaceId: string) {
+    return this.workspacesService.getJoinCode(workspaceId);
   }
 
   @Post('join')
@@ -140,19 +163,20 @@ export class WorkspacesController {
   @Post(':workspaceId/export/entries')
   async exportEntries(
     @Param('workspaceId') workspaceId: string,
-    @Query('startDate') startDate: string,
-    @Query('endDate') endDate: string,
+    @Query() { startDate, endDate }: HistoryQueryDto,
     @Res() res: Response,
   ) {
-    this.enforceExportRateLimit(workspaceId, 'entries');
-    const csv = await this.workspacesService.exportEntriesCsv(
-      workspaceId,
-      startDate,
-      endDate,
+    return this.sendExport(
+      res,
+      `${workspaceId}_entries`,
+      `standup-entries-${workspaceId}.csv`,
+      () =>
+        this.workspacesService.exportEntriesCsv(
+          workspaceId,
+          startDate,
+          endDate,
+        ),
     );
-    res.header('Content-Type', 'text/csv');
-    res.attachment(`standup-entries-${workspaceId}.csv`);
-    return res.send(csv);
   }
 
   @UseGuards(RateLimitGuard, JwtAuthGuard)
@@ -173,19 +197,20 @@ export class WorkspacesController {
   @Post(':workspaceId/export/summaries')
   async exportSummaries(
     @Param('workspaceId') workspaceId: string,
-    @Query('startDate') startDate: string,
-    @Query('endDate') endDate: string,
+    @Query() { startDate, endDate }: HistoryQueryDto,
     @Res() res: Response,
   ) {
-    this.enforceExportRateLimit(workspaceId, 'summaries');
-    const csv = await this.workspacesService.exportSummariesCsv(
-      workspaceId,
-      startDate,
-      endDate,
+    return this.sendExport(
+      res,
+      `${workspaceId}_summaries`,
+      `ai-summaries-${workspaceId}.csv`,
+      () =>
+        this.workspacesService.exportSummariesCsv(
+          workspaceId,
+          startDate,
+          endDate,
+        ),
     );
-    res.header('Content-Type', 'text/csv');
-    res.attachment(`ai-summaries-${workspaceId}.csv`);
-    return res.send(csv);
   }
 
   @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
@@ -200,7 +225,7 @@ export class WorkspacesController {
   async updateMemberRole(
     @Param('id') workspaceId: string,
     @Param('userId') userId: string,
-    @Body('role') role: 'OWNER' | 'ADMIN' | 'MEMBER',
+    @Body() { role }: UpdateMemberRoleDto,
     @Req() req: RequestWithUser,
   ) {
     return this.workspacesService.updateMemberRole(
@@ -231,16 +256,9 @@ export class WorkspacesController {
   @Get(':id/activity')
   async getActivityLog(
     @Param('id') workspaceId: string,
-    @Query('page') page?: string,
-    @Query('limit') limit?: string,
+    @Query() { page, limit }: PageQueryDto,
   ) {
-    const pageInt = page ? parseInt(page, 10) : 1;
-    const limitInt = limit ? parseInt(limit, 10) : 20;
-    return this.workspacesService.getActivityLog(
-      workspaceId,
-      pageInt,
-      limitInt,
-    );
+    return this.workspacesService.getActivityLog(workspaceId, page, limit);
   }
 
   @UseGuards(JwtAuthGuard, WorkspaceMembershipGuard)
@@ -248,15 +266,8 @@ export class WorkspacesController {
   @Post(':workspaceId/ask-ai')
   async askAi(
     @Param('workspaceId') workspaceId: string,
-    @Body('question') question: string,
-    @Body('days') days?: number,
+    @Body() { question, days }: AskAiDto,
   ) {
-    if (!question || question.trim().length === 0) {
-      throw new HttpException(
-        'Question cannot be empty',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-    return this.workspacesService.askAi(workspaceId, question, days || 30);
+    return this.workspacesService.askAi(workspaceId, question, days);
   }
 }

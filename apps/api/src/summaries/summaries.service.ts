@@ -4,7 +4,17 @@ import { AiService } from '../ai/ai.service';
 import { EventsGateway } from '../events/events.gateway';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
+import { DateTime } from 'luxon';
 import { NotificationsService } from '../notifications/notifications.service';
+import { toDateOnly } from '../common/workspace-time';
+
+type WeeklyStats = {
+  totalEntries: number;
+  totalBlockers: number;
+  resolvedBlockers: number;
+  avgSubmissionRate: number;
+  topMissers: string[];
+};
 
 @Injectable()
 export class SummariesService {
@@ -18,7 +28,6 @@ export class SummariesService {
     private readonly aiWeeklyDigestQueue: Queue,
     @InjectQueue('ai-summary')
     private readonly aiSummaryQueue: Queue,
-    @InjectQueue('email') private readonly emailQueue: Queue,
     private readonly notificationsService: NotificationsService,
   ) {}
 
@@ -26,16 +35,11 @@ export class SummariesService {
     const startOfDay = new Date(targetDate);
     startOfDay.setUTCHours(0, 0, 0, 0);
 
-    const endOfDay = new Date(targetDate);
-    endOfDay.setUTCHours(23, 59, 59, 999);
-
     const standups = await this.prisma.standupEntry.findMany({
       where: {
         workspaceId,
-        standupDate: {
-          gte: startOfDay,
-          lte: endOfDay,
-        },
+        standupDate: startOfDay,
+        status: { not: 'MISSED' },
       },
       include: {
         user: { select: { name: true } },
@@ -61,6 +65,24 @@ export class SummariesService {
       await this.aiService.generateDailySummary(compiledText);
 
     if (summaryContent) {
+      const members = await this.prisma.workspaceMember.findMany({
+        where: { workspaceId, isActive: true },
+        select: { userId: true, user: { select: { name: true } } },
+      });
+      const submittedIds = new Set(standups.map((s) => s.userId));
+      const missedMembers = members
+        .filter((m) => !submittedIds.has(m.userId))
+        .map((m) => m.user.name);
+      const data = {
+        content: summaryContent,
+        entryCount: standups.length,
+        blockerCount: standups.filter((s) => !!s.blockerFlag).length,
+        submissionRate: Math.round(
+          (1 - missedMembers.length / (members.length || 1)) * 100,
+        ),
+        missedMembers,
+      };
+
       const summary = await this.prisma.aiSummary.upsert({
         where: {
           workspaceId_summaryDate: {
@@ -68,19 +90,9 @@ export class SummariesService {
             summaryDate: startOfDay,
           },
         },
-        create: {
-          workspaceId,
-          summaryDate: startOfDay,
-          content: summaryContent,
-          entryCount: standups.length,
-          blockerCount: standups.filter((s) => !!s.blockerFlag).length,
-          submissionRate: 100, // TODO: calculate actual rate
-          missedMembers: [],
-        },
+        create: { workspaceId, summaryDate: startOfDay, ...data },
         update: {
-          content: summaryContent,
-          entryCount: standups.length,
-          blockerCount: standups.filter((s) => !!s.blockerFlag).length,
+          ...data,
           generatedAt: new Date(),
           isManualTrigger: true, // If upserted, it's likely a manual re-trigger
         },
@@ -92,7 +104,7 @@ export class SummariesService {
         summary,
       );
       this.logger.log(`Generated DAILY summary for workspace ${workspaceId}`);
-      await this.notifyAdmins(
+      await this.notificationsService.notifyAdmins(
         workspaceId,
         'SUMMARY_READY',
         'Daily Summary Ready',
@@ -113,16 +125,15 @@ export class SummariesService {
 
     const workspace = await this.prisma.workspace.findUnique({
       where: { id: workspaceId },
-      include: {
-        members: { where: { isActive: true } },
+      select: {
+        name: true,
+        _count: { select: { members: { where: { isActive: true } } } },
       },
     });
 
     if (!workspace) {
       throw new Error(`Workspace ${workspaceId} not found`);
     }
-
-    const activeMemberCount = workspace.members.length;
 
     const standups = await this.prisma.standupEntry.findMany({
       where: {
@@ -138,9 +149,33 @@ export class SummariesService {
       },
     });
 
+    // The scheduler adds a MISSED row for everyone who did not submit,
+    // so all rows together are what the team was expected to submit.
+    const missedCounts = new Map<string, number>();
+    for (const s of standups) {
+      if (s.status === 'MISSED') {
+        missedCounts.set(s.user.name, (missedCounts.get(s.user.name) || 0) + 1);
+      }
+    }
+    const totalEntries = standups.filter((s) => s.status !== 'MISSED').length;
+    const stats: WeeklyStats = {
+      totalEntries,
+      totalBlockers: standups.filter((s) => !!s.blockerFlag).length,
+      resolvedBlockers: standups.filter((s) => s.blockerFlag?.isResolved)
+        .length,
+      avgSubmissionRate: Math.round(
+        (totalEntries / (standups.length || 1)) * 100,
+      ),
+      // Only people who missed more than once
+      topMissers: [...missedCounts]
+        .filter(([, missed]) => missed > 1)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([name]) => name),
+    };
+
     // Requirement 17.6: Skip AI call if 0 submissions
-    const nonMissedEntries = standups.filter((s) => s.status !== 'MISSED');
-    if (nonMissedEntries.length === 0) {
+    if (totalEntries === 0) {
       this.logger.log(
         `0 submissions for workspace ${workspaceId} in the last 7 days. Skipping AI call.`,
       );
@@ -149,7 +184,7 @@ export class SummariesService {
         startOfPeriod,
         endOfPeriod,
         'Tidak ada aktivitas standup minggu ini.',
-        standups,
+        stats,
       );
     }
 
@@ -163,51 +198,6 @@ export class SummariesService {
       },
       orderBy: { summaryDate: 'asc' },
     });
-
-    // Metrics calculation
-    const totalEntries = nonMissedEntries.length;
-    const totalBlockers = standups.filter((s) => !!s.blockerFlag).length;
-    const resolvedBlockers = standups.filter(
-      (s) => s.blockerFlag?.isResolved,
-    ).length;
-
-    // Calculate avgSubmissionRate
-    let avgSubmissionRate = 0;
-    if (aiSummaries.length > 0) {
-      const sumRates = aiSummaries.reduce(
-        (acc, sum) => acc + sum.submissionRate,
-        0,
-      );
-      avgSubmissionRate = sumRates / aiSummaries.length;
-    } else {
-      // Fallback manual calculation if no daily summaries exist
-      const totalExpected = activeMemberCount * 5; // roughly 5 working days
-      avgSubmissionRate =
-        totalExpected > 0 ? (totalEntries / totalExpected) * 100 : 0;
-    }
-
-    // Top missers
-    const missedCounts = new Map<string, number>();
-    standups.forEach((s) => {
-      if (s.status === 'MISSED') {
-        missedCounts.set(s.user.name, (missedCounts.get(s.user.name) || 0) + 1);
-      }
-    });
-
-    let topMissers: string[] = [];
-    if (missedCounts.size > 0) {
-      const sortedMissers = Array.from(missedCounts.entries()).sort(
-        (a, b) => b[1] - a[1],
-      );
-      const maxMisses = sortedMissers[0][1];
-      if (maxMisses > 1) {
-        // Only highlight if they missed multiple times
-        topMissers = sortedMissers
-          .filter((m) => m[1] === maxMisses)
-          .map((m) => m[0]);
-      }
-    }
-    const topMissersText = topMissers.length > 0 ? topMissers.join(', ') : '-';
 
     // Text formatting
     const dailySummariesText = aiSummaries
@@ -226,11 +216,11 @@ export class SummariesService {
       workspace.name,
       startOfPeriod.toISOString().split('T')[0],
       endOfPeriod.toISOString().split('T')[0],
-      activeMemberCount,
-      avgSubmissionRate,
-      totalBlockers,
-      resolvedBlockers,
-      topMissersText,
+      workspace._count.members,
+      stats.avgSubmissionRate,
+      stats.totalBlockers,
+      stats.resolvedBlockers,
+      stats.topMissers.join(', ') || '-',
       dailySummariesText,
       blockerLogText,
     );
@@ -241,7 +231,7 @@ export class SummariesService {
         startOfPeriod,
         endOfPeriod,
         digestContent,
-        standups,
+        stats,
       );
     }
   }
@@ -251,28 +241,8 @@ export class SummariesService {
     startOfPeriod: Date,
     endOfPeriod: Date,
     content: string,
-    standups: (import('@prisma/client').StandupEntry & {
-      user: { name: string | null };
-      blockerFlag: import('@prisma/client').BlockerFlag | null;
-    })[],
+    stats: WeeklyStats,
   ) {
-    const nonMissedEntries = standups.filter((s) => s.status !== 'MISSED');
-    const missedCounts = new Map<string, number>();
-    standups.forEach((s) => {
-      if (s.status === 'MISSED' && s.user.name) {
-        missedCounts.set(s.user.name, (missedCounts.get(s.user.name) || 0) + 1);
-      }
-    });
-    const sortedMissers = Array.from(missedCounts.entries()).sort(
-      (a, b) => b[1] - a[1],
-    );
-    const topMissers = sortedMissers.slice(0, 3).map((m) => m[0]);
-
-    const totalBlockers = standups.filter((s) => !!s.blockerFlag).length;
-    const resolvedBlockers = standups.filter(
-      (s) => s.blockerFlag?.isResolved,
-    ).length;
-
     const digest = await this.prisma.weeklyDigest.upsert({
       where: {
         workspaceId_weekStartDate: {
@@ -285,20 +255,9 @@ export class SummariesService {
         weekStartDate: startOfPeriod,
         weekEndDate: endOfPeriod,
         content,
-        totalEntries: nonMissedEntries.length,
-        totalBlockers,
-        resolvedBlockers,
-        avgSubmissionRate: 0,
-        topMissers,
+        ...stats,
       },
-      update: {
-        content,
-        totalEntries: nonMissedEntries.length,
-        totalBlockers,
-        resolvedBlockers,
-        topMissers,
-        generatedAt: new Date(),
-      },
+      update: { content, ...stats, generatedAt: new Date() },
     });
 
     this.eventsGateway.broadcastToWorkspace(
@@ -309,7 +268,7 @@ export class SummariesService {
     this.logger.log(
       `Generated/Saved WEEKLY digest for workspace ${workspaceId}`,
     );
-    await this.notifyAdmins(
+    await this.notificationsService.notifyAdmins(
       workspaceId,
       'WEEKLY_DIGEST_READY',
       'Weekly Digest Ready',
@@ -339,10 +298,7 @@ export class SummariesService {
         submissionRate: 0,
         missedMembers: [],
       },
-      update: {
-        content,
-        generatedAt: new Date(),
-      },
+      update: {}, // a summary that already exists is better than this message
     });
 
     this.eventsGateway.broadcastToWorkspace(
@@ -369,62 +325,32 @@ export class SummariesService {
     });
   }
 
-  async dispatchWeeklyDigestJob(workspaceId: string, targetDate: Date) {
+  /** Today in the workspace's own time zone. */
+  private async today(workspaceId: string) {
+    const { timezone } = await this.prisma.workspace.findUniqueOrThrow({
+      where: { id: workspaceId },
+      select: { timezone: true },
+    });
+    return toDateOnly(DateTime.now().setZone(timezone));
+  }
+
+  async dispatchWeeklyDigestJob(workspaceId: string) {
     this.logger.log(
       `Manually dispatching Weekly Digest for workspace ${workspaceId}`,
     );
-    return this.aiWeeklyDigestQueue.add(
-      'generate-weekly-digest',
-      { workspaceId, targetDate },
-      { attempts: 3, backoff: { type: 'exponential', delay: 5000 } },
-    );
+    return this.aiWeeklyDigestQueue.add('generate-weekly-digest', {
+      workspaceId,
+      targetDate: await this.today(workspaceId),
+    });
   }
 
-  async dispatchDailySummaryJob(workspaceId: string, targetDate: Date) {
+  async dispatchDailySummaryJob(workspaceId: string) {
     this.logger.log(
       `Manually dispatching Daily Summary for workspace ${workspaceId}`,
     );
-    return this.aiSummaryQueue.add(
-      'generate-daily-summary',
-      { workspaceId, targetDate },
-      { attempts: 3, backoff: { type: 'exponential', delay: 5000 } },
-    );
-  }
-
-  private async notifyAdmins(
-    workspaceId: string,
-    type: import('@prisma/client').NotificationType,
-    title: string,
-    body: string,
-    entityId: string,
-  ) {
-    const admins = await this.prisma.workspaceMember.findMany({
-      where: {
-        workspaceId,
-        isActive: true,
-        role: { in: ['OWNER', 'ADMIN'] },
-      },
-      include: { user: true },
+    return this.aiSummaryQueue.add('generate-daily-summary', {
+      workspaceId,
+      targetDate: await this.today(workspaceId),
     });
-
-    for (const admin of admins) {
-      await this.notificationsService.createNotification(
-        admin.userId,
-        type,
-        title,
-        body,
-        workspaceId,
-        { entityId },
-      );
-
-      if (!admin.isMuted && admin.user.globalEmailPref !== 'OFF') {
-        await this.emailQueue.add('send-notification', {
-          email: admin.user.email,
-          workspaceName: workspaceId,
-          title,
-          body,
-        });
-      }
-    }
   }
 }
