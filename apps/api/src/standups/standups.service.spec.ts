@@ -62,7 +62,7 @@ describe('StandupsService', () => {
 
     service = module.get<StandupsService>(StandupsService);
     prisma = module.get<PrismaService>(PrismaService);
-    prisma.$transaction = jest.fn((run) => run(prisma));
+    prisma.$transaction = jest.fn((run) => run(prisma)) as any;
     queue = module.get(getQueueToken('ai-blocker'));
   });
 

@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { SchedulerService } from './scheduler.service';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { getQueueToken } from '@nestjs/bullmq';
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter';
 import { DateTime } from 'luxon';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RedisService } from '../common/redis/redis.service';
@@ -13,9 +14,11 @@ describe('SchedulerService', () => {
   let weeklyQueue: any;
   let emailQueue: any;
   let redis: any;
+  let events: EventEmitter2;
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot()],
       providers: [
         SchedulerService,
         {
@@ -54,6 +57,7 @@ describe('SchedulerService', () => {
         },
       ],
     }).compile();
+    await module.init(); // connects @OnEvent
 
     service = module.get<SchedulerService>(SchedulerService);
     prisma = module.get<PrismaService>(PrismaService);
@@ -61,6 +65,7 @@ describe('SchedulerService', () => {
     weeklyQueue = module.get(getQueueToken('ai-weekly-digest'));
     emailQueue = module.get(getQueueToken('email'));
     redis = module.get(RedisService);
+    events = module.get(EventEmitter2);
   });
 
   const at = (iso: string) =>
@@ -217,6 +222,119 @@ describe('SchedulerService', () => {
 
       await service.processWindowClose();
       expect(prisma.workspace.update).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Letting the database sleep', () => {
+    const jakarta = {
+      id: 'ws-1',
+      name: 'WS1',
+      timezone: 'Asia/Jakarta',
+      workingDays: [1, 2, 3, 4, 5],
+      standupWindowEnd: '11:00',
+      lastProcessedDate: null as Date | null,
+      subscriptionTier: 'FREE',
+    };
+    let stored: (typeof jakarta)[];
+    let reads: string[];
+    let now: DateTime;
+
+    const jakartaTime = (iso: string) =>
+      DateTime.fromISO(iso, { zone: 'Asia/Jakarta' });
+    /** Runs both crons every 5 minutes, up to and including `end`. */
+    const runUntil = async (end: string) => {
+      for (; now <= jakartaTime(end); now = now.plus({ minutes: 5 })) {
+        jest.setSystemTime(now.toMillis());
+        await service.processWindowClose();
+        await service.sendSubmissionReminders();
+      }
+    };
+    const closedDays = () =>
+      (prisma.workspace.update as jest.Mock).mock.calls.map(
+        ([{ where, data }]) =>
+          `${where.id} ${data.lastProcessedDate.toISOString().slice(0, 10)}`,
+      );
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      now = jakartaTime('2026-12-21T00:00'); // Monday
+      stored = [{ ...jakarta }];
+      reads = [];
+      // Copies, because a real query never returns the same object twice
+      (prisma.workspace.findMany as jest.Mock).mockImplementation(() => {
+        reads.push(
+          DateTime.now().setZone('Asia/Jakarta').toFormat('ccc HH:mm'),
+        );
+        return Promise.resolve(stored.map((workspace) => ({ ...workspace })));
+      });
+      (prisma.workspace.update as jest.Mock).mockImplementation(
+        ({ where, data }) =>
+          Promise.resolve(
+            Object.assign(
+              stored.find(({ id }) => id === where.id)!,
+              data,
+            ),
+          ),
+      );
+    });
+    afterEach(() => jest.useRealTimers());
+
+    it('reads the workspaces a few times a day instead of every 5 minutes', async () => {
+      await runUntil('2026-12-21T23:55');
+
+      expect(closedDays()).toEqual(['ws-1 2026-12-21']);
+      // The start, the reminder, the close, and otherwise once per 6 hours
+      expect(reads).toEqual([
+        'Mon 00:00',
+        'Mon 06:05',
+        'Mon 10:30',
+        'Mon 11:05',
+        'Mon 17:10',
+        'Mon 23:15',
+      ]);
+    });
+
+    it('follows changed settings and new workspaces on the next run', async () => {
+      await runUntil('2026-12-21T07:00');
+      stored[0].standupWindowEnd = '08:00';
+      stored.push({ ...jakarta, id: 'ws-2', standupWindowEnd: '09:00' });
+      events.emit('workspace.schedule_changed');
+      await runUntil('2026-12-21T09:05');
+
+      expect(closedDays()).toEqual(['ws-1 2026-12-21', 'ws-2 2026-12-21']);
+    });
+
+    it('checks the current settings before it closes a window', async () => {
+      await runUntil('2026-12-21T10:00');
+      stored[0].standupWindowEnd = '15:00'; // another instance handled this change
+      await runUntil('2026-12-21T14:55');
+      expect(closedDays()).toEqual([]);
+
+      await runUntil('2026-12-21T15:05');
+      expect(closedDays()).toEqual(['ws-1 2026-12-21']);
+    });
+
+    it('reads again on the next run when the database did not answer', async () => {
+      await runUntil('2026-12-21T07:00');
+      stored[0].standupWindowEnd = '08:00';
+      events.emit('workspace.schedule_changed');
+      (prisma.workspace.findMany as jest.Mock).mockRejectedValueOnce(
+        new Error("P1001: Can't reach database server"),
+      );
+      await expect(runUntil('2026-12-21T07:05')).rejects.toThrow('P1001');
+      await runUntil('2026-12-21T08:05');
+
+      expect(closedDays()).toEqual(['ws-1 2026-12-21']);
+    });
+
+    it('skips a workspace with broken settings, not the others', async () => {
+      stored.unshift(
+        { ...jakarta, id: 'bad-zone', timezone: 'Mars/Base' },
+        { ...jakarta, id: 'bad-time', standupWindowEnd: 'noon' },
+      );
+      await runUntil('2026-12-21T11:05');
+
+      expect(closedDays()).toEqual(['ws-1 2026-12-21']);
     });
   });
 

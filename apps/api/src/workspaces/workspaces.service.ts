@@ -73,7 +73,7 @@ export class WorkspacesService {
     const joinCode = crypto.randomBytes(4).toString('hex');
     const joinPassword = crypto.randomBytes(4).toString('hex');
 
-    return this.prisma.workspace.create({
+    const workspace = await this.prisma.workspace.create({
       data: {
         name,
         slug,
@@ -92,6 +92,8 @@ export class WorkspacesService {
         },
       },
     });
+    this.eventEmitter.emit('workspace.schedule_changed');
+    return workspace;
   }
 
   /** Kept out of getMyWorkspaces: only people who may invite others get the room code. */
@@ -124,7 +126,7 @@ export class WorkspacesService {
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const workspace = await tx.workspace.update({
         where: { id },
         data: {
@@ -148,6 +150,8 @@ export class WorkspacesService {
 
       return workspace;
     });
+    this.eventEmitter.emit('workspace.schedule_changed');
+    return updated;
   }
 
   async inviteMember(workspaceId: string, email: string, inviterId: string) {

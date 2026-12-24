@@ -30,6 +30,7 @@ describe('WorkspacesService', () => {
             workspace: {
               findUnique: jest.fn(),
               findUniqueOrThrow: jest.fn(),
+              create: jest.fn(),
               update: jest.fn(),
             },
             standupEntry: { findMany: jest.fn(), count: jest.fn() },
@@ -202,6 +203,16 @@ describe('WorkspacesService', () => {
     it('accepts hours without a leading zero', async () => {
       await save({ standupWindowStart: '8:30', standupWindowEnd: '10:00' });
       expect(prismaService.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('tells the scheduler about new workspaces and changed settings', async () => {
+      await service.createWorkspace('Team', 'user-1');
+      expect(eventEmitter.emit).toHaveBeenCalledTimes(1);
+      await save({ standupWindowEnd: '10:00' });
+      expect(eventEmitter.emit).toHaveBeenCalledTimes(2);
+      expect(eventEmitter.emit).toHaveBeenLastCalledWith(
+        'workspace.schedule_changed',
+      );
     });
   });
 
