@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { PageQueryDto } from '../common/dto/page-query.dto';
 
 @UseGuards(JwtAuthGuard)
 @Controller('users/me/notifications')
@@ -19,22 +20,18 @@ export class NotificationsController {
   @Get()
   async getNotifications(
     @Req() req: { user: { id: string; sub?: string } },
-    @Query('isRead') isRead?: string,
-    @Query('page') page: string = '1',
-    @Query('limit') limit: string = '20',
+    @Query('isRead') isRead: string | undefined,
+    @Query() { page, limit }: PageQueryDto,
   ) {
     const isReadBool =
       isRead === 'true' ? true : isRead === 'false' ? false : undefined;
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
-    const offset = (pageNum - 1) * limitNum;
     const userId = req.user.id || req.user.sub || '';
 
     return this.notificationsService.getUserNotifications(
       userId,
       isReadBool,
-      limitNum,
-      offset,
+      limit,
+      (page - 1) * limit,
     );
   }
 

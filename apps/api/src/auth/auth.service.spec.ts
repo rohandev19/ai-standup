@@ -300,25 +300,25 @@ describe('AuthService', () => {
     }
   });
 
-  it('maintains backward compatibility with pre-existing unhashed tokens', async () => {
-    // Setup legacy unhashed token directly in redis
-    redisStore.set('reset-password:legacy-raw-token', 'user-legacy');
+  const sha256 = (token: string) =>
+    crypto.createHash('sha256').update(token).digest('hex');
 
-    const resetRes = await service.resetPassword(
-      'legacy-raw-token',
-      'NewPassword123',
+  it('does not accept a hash read from Redis as a token', async () => {
+    const storedHash = sha256('raw-token');
+    redisStore.set(`reset-password:${storedHash}`, '2:user-1');
+    redisStore.set(`refresh-token:${storedHash}`, '2:user-1');
+
+    await expect(
+      service.resetPassword(storedHash, 'NewPassword123'),
+    ).rejects.toThrow('Invalid or expired reset token');
+    await expect(service.refresh(storedHash)).rejects.toThrow(
+      'Invalid or expired refresh token',
     );
-    expect(resetRes.message).toContain('successfully reset');
-    expect(usersService.replacePassword).toHaveBeenCalledWith(
-      'user-legacy',
-      0,
-      'hashed-password',
-    );
-    expect(redisStore.has('reset-password:legacy-raw-token')).toBe(false);
+    expect(usersService.replacePassword).not.toHaveBeenCalled();
   });
 
   it('rejects old reset links after a password change or a concurrent reset', async () => {
-    redisStore.set('reset-password:old-token', '2:user-legacy');
+    redisStore.set(`reset-password:${sha256('old-token')}`, '2:user-legacy');
     usersService.replacePassword.mockResolvedValue(false);
 
     await expect(

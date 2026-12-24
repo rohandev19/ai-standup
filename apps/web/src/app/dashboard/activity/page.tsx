@@ -5,7 +5,7 @@ import { Badge } from '@/components/Badge/Badge';
 import { Button } from '@/components/Button/Button';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { api } from '@/lib/api';
-import { Mail, Key, UserMinus, CheckCircle2, PlusCircle, Check, UserPlus, Activity } from 'lucide-react';
+import { Mail, Key, UserMinus, CheckCircle2, Check, Settings, ShieldAlert, Activity } from 'lucide-react';
 import styles from './activity.module.css';
 
 interface AuditLog {
@@ -17,20 +17,18 @@ interface AuditLog {
 }
 
 const actionLabels: Record<string, string> = {
-  'member.invited': 'Invite Sent',
-  'member.bulk_invited': 'Bulk Invite Sent',
+  'invite.sent': 'Invite Sent',
   'member.role_updated': 'Role Changed',
   'member.removed': 'Member Removed',
   'blocker.resolved': 'Blocker Resolved',
-  'workspace.created': 'Workspace Created',
   'workspace.onboarding_completed': 'Onboarding Completed',
-  'member.joined': 'Member Joined',
+  'workspace.settings_updated': 'Settings Changed',
+  'SECURITY_VIOLATION': 'Access Refused',
 };
 
 const getActionIcon = (action: string) => {
   switch (action) {
-    case 'member.invited':
-    case 'member.bulk_invited':
+    case 'invite.sent':
       return <Mail size={14} />;
     case 'member.role_updated':
       return <Key size={14} />;
@@ -38,26 +36,25 @@ const getActionIcon = (action: string) => {
       return <UserMinus size={14} />;
     case 'blocker.resolved':
       return <CheckCircle2 size={14} />;
-    case 'workspace.created':
-      return <PlusCircle size={14} />;
     case 'workspace.onboarding_completed':
       return <Check size={14} />;
-    case 'member.joined':
-      return <UserPlus size={14} />;
+    case 'workspace.settings_updated':
+      return <Settings size={14} />;
+    case 'SECURITY_VIOLATION':
+      return <ShieldAlert size={14} />;
     default:
       return <Activity size={14} />;
   }
 };
 
 const actionVariants: Record<string, 'info' | 'success' | 'warning' | 'danger' | 'purple' | 'neutral'> = {
-  'member.invited': 'purple',
-  'member.bulk_invited': 'purple',
+  'invite.sent': 'purple',
   'member.role_updated': 'info',
   'member.removed': 'warning',
   'blocker.resolved': 'success',
-  'workspace.created': 'success',
   'workspace.onboarding_completed': 'success',
-  'member.joined': 'success',
+  'workspace.settings_updated': 'info',
+  'SECURITY_VIOLATION': 'danger',
 };
 
 export default function ActivityPage() {
@@ -115,20 +112,20 @@ export default function ActivityPage() {
   const getActionDetail = (entry: AuditLog): string => {
     const meta = entry.metadataJson || {};
     switch (entry.action) {
-      case 'member.invited':
+      case 'invite.sent':
         return `Sent invitation to ${String(meta.email || '')}`;
-      case 'member.bulk_invited':
-        return `Sent ${String(meta.count || 0)} invitations`;
       case 'member.role_updated':
         return `Changed role to ${String(meta.newRole || '')}`;
       case 'blocker.resolved':
         return 'Resolved blocker';
       case 'member.removed':
         return 'Removed member from workspace';
-      case 'workspace.created':
-        return 'Created the workspace';
-      case 'member.joined':
-        return 'Joined the workspace';
+      case 'workspace.onboarding_completed':
+        return 'Finished the workspace setup';
+      case 'workspace.settings_updated':
+        return 'Changed the workspace settings';
+      case 'SECURITY_VIOLATION':
+        return `Tried ${String(meta.method || '')} ${String(meta.path || '')} without permission`;
       default:
         return 'Performed an action';
     }

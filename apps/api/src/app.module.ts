@@ -20,6 +20,7 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { BillingModule } from './billing/billing.module';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { RequestIdMiddleware } from './common/middleware/request-id.middleware';
+import { requestTracker } from './common/guards/request-tracker';
 import { Request } from 'express';
 
 @Module({
@@ -60,12 +61,15 @@ import { Request } from 'express';
     AnalyticsModule,
     BillingModule,
     EventEmitterModule.forRoot(),
-    ThrottlerModule.forRoot([
-      {
-        ttl: 60000,
-        limit: 100,
-      },
-    ]),
+    ThrottlerModule.forRoot({
+      getTracker: requestTracker,
+      throttlers: [
+        {
+          ttl: 60000,
+          limit: 100,
+        },
+      ],
+    }),
   ],
   controllers: [AppController],
   providers: [

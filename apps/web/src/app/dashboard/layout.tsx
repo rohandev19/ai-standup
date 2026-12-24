@@ -4,6 +4,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
+import { api } from '@/lib/api';
 import { io } from 'socket.io-client';
 import NotificationBell from '@/components/NotificationBell';
 import OnboardingWizard from '@/components/OnboardingWizard';
@@ -68,11 +69,22 @@ export default function DashboardLayout({
       transports: ['websocket'],
     });
 
+    const loadUnreadCount = () => {
+      api.get('/users/me/notifications?limit=1')
+        .then((res) => setUnreadCount(res.data.unreadCount))
+        .catch((err) => console.error('Failed to fetch the unread count', err));
+    };
+
     socketInstance.on('connect', () => {
       console.log('WebSocket connected', socketInstance.id);
       // Join workspace room
       socketInstance.emit('join_workspace', { workspaceId: activeWorkspace.id });
+      loadUnreadCount();
     });
+
+    // The server hangs up when the access token runs out. This request renews the token,
+    // and the new token runs this effect again.
+    socketInstance.on('token_expired', loadUnreadCount);
 
     socketInstance.on('disconnect', () => {
       console.log('WebSocket disconnected');
@@ -300,7 +312,8 @@ export default function DashboardLayout({
           </div>
         </header>
 
-        <main className={styles.content}>
+        {/* The key restarts the open page, so nothing of the previous workspace stays on screen */}
+        <main key={activeWorkspace?.id} className={styles.content}>
           {isWorkspaceLoading ? <div>Loading workspace data...</div> : children}
         </main>
       </div>

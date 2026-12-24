@@ -1,5 +1,7 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { io } from 'socket.io-client';
+import { api } from '@/lib/api';
 import DashboardLayout from './layout';
 import { useAuth } from '@/contexts/AuthContext';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
@@ -13,6 +15,9 @@ jest.mock('@/contexts/AuthContext', () => ({
 jest.mock('@/contexts/WorkspaceContext', () => ({
   useWorkspace: jest.fn(),
 }));
+
+jest.mock('socket.io-client', () => ({ io: jest.fn() }));
+jest.mock('@/lib/api', () => ({ api: { get: jest.fn() } }));
 
 // Mock next/navigation
 jest.mock('next/navigation', () => ({
@@ -84,5 +89,58 @@ describe('DashboardLayout (Protected Route)', () => {
     
     // Content should be rendered
     expect(screen.getByTestId('dashboard-content')).toBeInTheDocument();
+  });
+
+  describe('with an open workspace', () => {
+    const openWorkspace = (id: string) =>
+      (useWorkspace as jest.Mock).mockReturnValue({
+        workspaces: [{ id, name: id }],
+        activeWorkspace: { id, name: id, members: [{ role: 'ADMIN' }], onboardingCompleted: true },
+        isLoading: false,
+      });
+    const page = () => (
+      <DashboardLayout>
+        <input aria-label="question" />
+      </DashboardLayout>
+    );
+    const signIn = (accessToken?: string) =>
+      (useAuth as jest.Mock).mockReturnValue({
+        user: { id: 'u1', email: 'test@example.com' },
+        accessToken,
+        isLoading: false,
+        logout: jest.fn(),
+      });
+
+    it('clears the open page when the workspace changes', () => {
+      signIn();
+      openWorkspace('w1');
+      const { rerender } = render(page());
+      fireEvent.change(screen.getByLabelText('question'), { target: { value: 'about w1' } });
+
+      rerender(page());
+      expect(screen.getByLabelText('question')).toHaveValue('about w1');
+
+      openWorkspace('w2');
+      rerender(page());
+      expect(screen.getByLabelText('question')).toHaveValue('');
+    });
+
+    it('shows unread notifications that arrived before the page was opened', async () => {
+      const handlers: Record<string, () => void> = {};
+      (io as jest.Mock).mockReturnValue({
+        on: (event: string, handler: () => void) => {
+          handlers[event] = handler;
+        },
+        emit: jest.fn(),
+        disconnect: jest.fn(),
+      });
+      (api.get as jest.Mock).mockResolvedValue({ data: { items: [], unreadCount: 7 } });
+      signIn('token');
+      openWorkspace('w1');
+      render(page());
+
+      await act(async () => handlers.connect());
+      expect(screen.getByLabelText('Notifications')).toHaveTextContent('7');
+    });
   });
 });

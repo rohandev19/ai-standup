@@ -1,4 +1,5 @@
 import {
+  IsDateString,
   IsEmail,
   IsNotEmpty,
   IsString,
@@ -25,6 +26,6 @@ export class RegisterDto {
   @Matches(/(?=.*\d)/, { message: 'Password must contain at least one number' })
   password!: string;
 
-  @IsNotEmpty()
-  consentGivenAt!: string; // ISO date string expected
+  @IsDateString()
+  consentGivenAt!: string;
 }

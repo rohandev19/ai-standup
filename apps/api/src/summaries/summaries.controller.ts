@@ -45,15 +45,13 @@ export class SummariesController {
   @Post('trigger-daily')
   async triggerDailySummary(@Param('workspaceId') workspaceId: string) {
     this.enforceRateLimit(workspaceId, 'daily', 60 * 1000); // 1 minute
-    const today = new Date();
-    return this.summariesService.dispatchDailySummaryJob(workspaceId, today);
+    return this.summariesService.dispatchDailySummaryJob(workspaceId);
   }
 
   @Roles('OWNER', 'ADMIN')
   @Post('digests/trigger')
   async triggerWeeklyDigest(@Param('workspaceId') workspaceId: string) {
     this.enforceRateLimit(workspaceId, 'weekly', 60 * 60 * 1000); // 1 hour
-    const today = new Date();
-    return this.summariesService.dispatchWeeklyDigestJob(workspaceId, today);
+    return this.summariesService.dispatchWeeklyDigestJob(workspaceId);
   }
 }

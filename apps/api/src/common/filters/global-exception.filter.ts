@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import * as Sentry from '@sentry/node';
+import { Prisma } from '@prisma/client';
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -18,15 +19,25 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
 
+    // Two requests at once can both pass an "already exists?" check; the database then
+    // refuses the second one. That is a conflict, not a server error.
+    const isDuplicate =
+      exception instanceof Prisma.PrismaClientKnownRequestError &&
+      exception.code === 'P2002';
+
     const status =
       exception instanceof HttpException
         ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+        : isDuplicate
+          ? HttpStatus.CONFLICT
+          : HttpStatus.INTERNAL_SERVER_ERROR;
 
     let message: string | string[] =
       exception instanceof HttpException
         ? exception.message
-        : 'Internal server error';
+        : isDuplicate
+          ? 'This was already saved. Please refresh the page.'
+          : 'Internal server error';
 
     if (exception instanceof HttpException) {
       const errResponse = exception.getResponse() as any;

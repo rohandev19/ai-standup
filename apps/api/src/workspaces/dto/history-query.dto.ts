@@ -1,13 +1,7 @@
-import {
-  IsOptional,
-  IsString,
-  IsInt,
-  Min,
-  IsDateString,
-} from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsOptional, IsString, IsDateString } from 'class-validator';
+import { PageQueryDto } from '../../common/dto/page-query.dto';
 
-export class HistoryQueryDto {
+export class HistoryQueryDto extends PageQueryDto {
   @IsOptional()
   @IsDateString()
   startDate?: string;
@@ -23,16 +17,4 @@ export class HistoryQueryDto {
   @IsOptional()
   @IsString()
   keyword?: string;
-
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  page?: number = 1;
-
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  limit?: number = 20;
 }

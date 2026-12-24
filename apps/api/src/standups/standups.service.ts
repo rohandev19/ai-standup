@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Logger,
   BadRequestException,
   NotFoundException,
   ForbiddenException,
@@ -9,9 +10,18 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DateTime } from 'luxon';
+import { atTime, isWorkingDay, toDateOnly } from '../common/workspace-time';
+
+// A blocker is shown as LOW from the start; the AI job replaces this when it has an answer.
+const UNRATED_BLOCKER = {
+  severity: 'LOW',
+  reason: 'Not rated by AI yet',
+} as const;
 
 @Injectable()
 export class StandupsService {
+  private readonly logger = new Logger(StandupsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     @InjectQueue('ai-blocker') private aiBlockerQueue: Queue,
@@ -30,8 +40,7 @@ export class StandupsService {
       where: { id: workspaceId },
       select: { timezone: true },
     });
-    const localTime = DateTime.now().setZone(workspace.timezone);
-    const today = localTime.startOf('day').toJSDate();
+    const today = toDateOnly(DateTime.now().setZone(workspace.timezone));
 
     // 2. Prevent duplicate submission for the same date (Requirement 5.2)
     const existing = await this.prisma.standupEntry.findUnique({
@@ -44,61 +53,37 @@ export class StandupsService {
       },
     });
 
-    if (existing) {
-      if (existing.status !== 'MISSED') {
-        throw new BadRequestException(
-          'You have already submitted a standup for today',
-        );
-      }
+    if (existing && existing.status !== 'MISSED') {
+      throw new BadRequestException(
+        'You have already submitted a standup for today',
+      );
     }
 
-    // 3. Determine status based on blocker text
-    const hasBlocker = Boolean(blockerText && blockerText.trim().length > 0);
-    const status = hasBlocker
-      ? 'PENDING_AI'
-      : existing && existing.status === 'MISSED'
-        ? 'LATE'
-        : 'SUBMITTED';
+    // 3. Save. An existing entry here is the MISSED one made at window close.
+    const status = existing ? 'LATE' : 'SUBMITTED';
+    const data = {
+      yesterdayText,
+      todayText,
+      blockerText,
+      status,
+      submittedAt: new Date(),
+      ...(blockerText?.trim() && { blockerFlag: { create: UNRATED_BLOCKER } }),
+    } as const;
+    const entry = existing
+      ? await this.prisma.standupEntry.update({
+          where: { id: existing.id },
+          data,
+        })
+      : await this.prisma.standupEntry.create({
+          data: { workspaceId, userId, standupDate: today, ...data },
+        });
 
-    let entry;
-
-    if (existing) {
-      // Update the automatically created MISSED entry (Late submission)
-      entry = await this.prisma.standupEntry.update({
-        where: { id: existing.id },
-        data: {
-          yesterdayText,
-          todayText,
-          blockerText,
-          status,
-          submittedAt: new Date(),
-        },
-      });
-    } else {
-      // 4. Create Entry
-      entry = await this.prisma.standupEntry.create({
-        data: {
-          workspaceId,
-          userId,
-          standupDate: today,
-          yesterdayText,
-          todayText,
-          blockerText,
-          status,
-          submittedAt: new Date(),
-        },
-      });
+    // 4. Enqueue AI processing if needed
+    if (blockerText?.trim()) {
+      await this.queueBlockerRating(entry.id, blockerText);
     }
 
-    // 5. Enqueue AI processing if needed
-    if (hasBlocker) {
-      await this.aiBlockerQueue.add('extract-blockers', {
-        standupId: entry.id,
-        blockerText,
-      });
-    }
-
-    // 6. Broadcast real-time presence update (Phase 5)
+    // 5. Broadcast real-time presence update (Phase 5)
     this.eventEmitter.emit('standup.submitted', {
       workspaceId,
       userId,
@@ -106,6 +91,21 @@ export class StandupsService {
     });
 
     return entry;
+  }
+
+  /** The standup is already saved, so a queue outage is logged, not returned as an error. */
+  private async queueBlockerRating(standupId: string, blockerText: string) {
+    try {
+      await this.aiBlockerQueue.add('extract-blockers', {
+        standupId,
+        blockerText,
+      });
+    } catch (error) {
+      this.logger.error(
+        `AI rating not queued for standup ${standupId}, its blocker stays LOW`,
+        error,
+      );
+    }
   }
 
   async editStandup(
@@ -124,30 +124,29 @@ export class StandupsService {
 
     // TODO: Verify if within grace period (Requirement 6.3 - edits allowed before window closes)
     // For now, we allow simple edits. If blocker text changes, we might need to re-run AI.
-    const hasNewBlocker = Boolean(
-      data.blockerText && data.blockerText.trim().length > 0,
-    );
-    const status = hasNewBlocker ? 'PENDING_AI' : 'SUBMITTED';
+    const blockerChanged =
+      data.blockerText !== undefined && data.blockerText !== entry.blockerText;
+    const newBlocker = blockerChanged && data.blockerText?.trim();
 
-    const updated = await this.prisma.standupEntry.update({
-      where: { id: entryId },
-      data: {
-        ...data,
-        status,
-        editedAt: new Date(),
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (blockerChanged) {
+        await tx.blockerFlag.deleteMany({
+          where: { standupEntryId: entryId },
+        });
+      }
+      return tx.standupEntry.update({
+        where: { id: entryId },
+        data: {
+          ...data,
+          ...(newBlocker && { blockerFlag: { create: UNRATED_BLOCKER } }),
+          status: entry.status === 'MISSED' ? 'LATE' : entry.status,
+          editedAt: new Date(),
+        },
+      });
     });
 
-    if (hasNewBlocker && data.blockerText !== entry.blockerText) {
-      // Re-run AI analysis
-      // Delete existing blockers
-      await this.prisma.blockerFlag.deleteMany({
-        where: { standupEntryId: entryId },
-      });
-      await this.aiBlockerQueue.add('extract-blockers', {
-        standupId: entryId,
-        blockerText: data.blockerText,
-      });
+    if (newBlocker) {
+      await this.queueBlockerRating(entryId, data.blockerText!);
     }
 
     return updated;
@@ -171,59 +170,39 @@ export class StandupsService {
     if (!workspace) throw new NotFoundException('Workspace not found');
 
     const localTime = DateTime.now().setZone(workspace.timezone);
-    const today = localTime.startOf('day').toJSDate();
+    const today = toDateOnly(localTime);
 
-    const standups = await this.prisma.standupEntry.findMany({
-      where: {
-        workspaceId,
-        standupDate: today,
-      },
-      include: {
-        blockerFlag: true,
-      },
-    });
-
-    const aiSummary = await this.prisma.aiSummary.findUnique({
-      where: {
-        workspaceId_summaryDate: {
+    const [standups, aiSummary] = await Promise.all([
+      this.prisma.standupEntry.findMany({
+        where: {
           workspaceId,
-          summaryDate: today,
+          standupDate: today,
         },
-      },
-      select: { content: true },
-    });
-
-    // Window Status Logic (mirroring Scheduler: 0=Sun..6=Sat, or 7=Sun)
-    const jsDay = localTime.weekday === 7 ? 0 : localTime.weekday;
-    const isWorkingDay =
-      workspace.workingDays.includes(jsDay) ||
-      workspace.workingDays.includes(localTime.weekday);
+        include: {
+          blockerFlag: true,
+        },
+      }),
+      this.prisma.aiSummary.findUnique({
+        where: {
+          workspaceId_summaryDate: {
+            workspaceId,
+            summaryDate: today,
+          },
+        },
+        select: { content: true },
+      }),
+    ]);
 
     let windowStatus: 'open' | 'closed' = 'closed';
     let windowRemaining = '0m';
+    let windowEnded = false; // stays false on days off and before the window opens
 
-    if (isWorkingDay) {
-      const [startHour, startMinute] = workspace.standupWindowStart
-        .split(':')
-        .map(Number);
-      const [endHour, endMinute] = workspace.standupWindowEnd
-        .split(':')
-        .map(Number);
+    if (isWorkingDay(localTime, workspace.workingDays)) {
+      const windowStartTime = atTime(localTime, workspace.standupWindowStart);
+      const windowEndTime = atTime(localTime, workspace.standupWindowEnd);
+      windowEnded = localTime > windowEndTime;
 
-      const windowStartTime = localTime.set({
-        hour: startHour,
-        minute: startMinute,
-        second: 0,
-        millisecond: 0,
-      });
-      const windowEndTime = localTime.set({
-        hour: endHour,
-        minute: endMinute,
-        second: 0,
-        millisecond: 0,
-      });
-
-      if (localTime >= windowStartTime && localTime <= windowEndTime) {
+      if (localTime >= windowStartTime && !windowEnded) {
         windowStatus = 'open';
         const diffInMinutes = windowEndTime.diff(localTime, 'minutes').minutes;
         if (diffInMinutes > 60) {
@@ -237,8 +216,9 @@ export class StandupsService {
     }
 
     // Map members to their status
+    const entryByUser = new Map(standups.map((s) => [s.userId, s]));
     const members = workspace.members.map((member) => {
-      const entry = standups.find((s) => s.userId === member.userId);
+      const entry = entryByUser.get(member.userId);
       let status = 'not_yet';
       let time = null;
       let yesterday = null;
@@ -254,10 +234,11 @@ export class StandupsService {
             : entry.status === 'LATE'
               ? 'late'
               : 'submitted';
-        const submittedLocal = DateTime.fromJSDate(
-          entry.submittedAt || new Date(),
-        ).setZone(workspace.timezone);
-        time = submittedLocal.toFormat('HH:mm');
+        if (entry.submittedAt && status !== 'missed') {
+          time = DateTime.fromJSDate(entry.submittedAt)
+            .setZone(workspace.timezone)
+            .toFormat('HH:mm');
+        }
         yesterday = entry.yesterdayText;
         todayText = entry.todayText;
         if (entry.blockerFlag) {
@@ -268,7 +249,7 @@ export class StandupsService {
             isResolved: entry.blockerFlag.isResolved,
           };
         }
-      } else if (windowStatus === 'closed') {
+      } else if (windowEnded) {
         status = 'missed';
       }
 
@@ -284,16 +265,15 @@ export class StandupsService {
       };
     });
 
-    const activeBlockers = standups.reduce(
-      (acc, s) => acc + (s.blockerFlag && !s.blockerFlag.isResolved ? 1 : 0),
-      0,
-    );
-
     return {
       stats: {
-        submitted: standups.length,
+        submitted: members.filter(
+          (m) => m.status === 'submitted' || m.status === 'late',
+        ).length,
         totalMembers: workspace.members.length,
-        activeBlockers,
+        activeBlockers: members.filter(
+          (m) => m.blocker && !m.blocker.isResolved,
+        ).length,
         windowStatus,
         windowRemaining,
       },

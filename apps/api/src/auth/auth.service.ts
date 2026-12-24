@@ -51,16 +51,10 @@ export class AuthService {
     prefix: 'verify-email' | 'reset-password' | 'refresh-token',
     token: string,
   ): Promise<{ value: string | null; key: string }> {
-    const hashedKey = `${prefix}:${this.hashToken(token)}`;
-    const value = (await this.redisService.get(hashedKey)) as string | null;
-    if (value) return { value, key: hashedKey };
-
-    // Existing tokens may still be stored under their un-hashed keys.
-    const legacyKey = `${prefix}:${token}`;
-    return {
-      value: (await this.redisService.get(legacyKey)) as string | null,
-      key: legacyKey,
-    };
+    // Only the hash is looked up. Accepting the raw key as well would let anyone
+    // who can read Redis use a stored hash as a working token.
+    const key = `${prefix}:${this.hashToken(token)}`;
+    return { value: (await this.redisService.get(key)) as string | null, key };
   }
 
   private sessionTokenValue(user: SessionUser): string {
@@ -316,7 +310,6 @@ export class AuthService {
       await this.redisService.del(
         `refresh-token:${this.hashToken(refreshToken)}`,
       );
-      await this.redisService.del(`refresh-token:${refreshToken}`);
     }
     return { message: 'Logged out successfully' };
   }

@@ -3,6 +3,8 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { EventsGateway } from '../events/events.gateway';
 import { NotificationType, Prisma } from '@prisma/client';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
 
 @Injectable()
 export class NotificationsService {
@@ -11,6 +13,7 @@ export class NotificationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly eventsGateway: EventsGateway,
+    @InjectQueue('email') private readonly emailQueue: Queue,
   ) {}
 
   async createNotification(
@@ -42,6 +45,47 @@ export class NotificationsService {
     });
 
     return notification;
+  }
+
+  /** Tells every owner and admin in the app, and by email unless they turned it off. */
+  async notifyAdmins(
+    workspaceId: string,
+    type: NotificationType,
+    title: string,
+    body: string,
+    entityId: string,
+  ) {
+    const admins = await this.prisma.workspaceMember.findMany({
+      where: {
+        workspaceId,
+        isActive: true,
+        role: { in: ['OWNER', 'ADMIN'] },
+      },
+      select: {
+        userId: true,
+        isMuted: true,
+        user: { select: { email: true, globalEmailPref: true } },
+      },
+    });
+
+    for (const admin of admins) {
+      await this.createNotification(
+        admin.userId,
+        type,
+        title,
+        body,
+        workspaceId,
+        { entityId },
+      );
+
+      if (!admin.isMuted && admin.user.globalEmailPref !== 'OFF') {
+        await this.emailQueue.add('send-notification', {
+          email: admin.user.email,
+          title,
+          body,
+        });
+      }
+    }
   }
 
   async getUserNotifications(

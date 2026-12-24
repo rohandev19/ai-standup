@@ -1,6 +1,7 @@
 'use client';
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { io, Socket } from 'socket.io-client';
+import { io } from 'socket.io-client';
+import { debounce } from 'lodash';
 import { Card } from '@/components/Card/Card';
 import { Badge } from '@/components/Badge/Badge';
 import { Button } from '@/components/Button/Button';
@@ -51,7 +52,6 @@ export default function DashboardClient() {
     loadingRef.current = loading;
   }, [loading]);
   const [error, setError] = useState<string | null>(null);
-  const socketRef = useRef<Socket | null>(null);
 
   // 1. Initial State Fetch via REST
   const fetchDashboardState = useCallback(async () => {
@@ -100,13 +100,10 @@ export default function DashboardClient() {
   useEffect(() => {
     if (!accessToken || !activeWorkspaceId) return;
 
-    const socketUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
-    const socket = io(socketUrl, {
+    const socket = io(process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000', {
       auth: { token: accessToken },
-      reconnectionAttempts: 10,
-      reconnectionDelay: 2000,
+      transports: ['websocket'],
     });
-    socketRef.current = socket;
 
     socket.on('connect', () => {
       setIsConnected(true);
@@ -123,61 +120,19 @@ export default function DashboardClient() {
       setIsConnected(false);
     });
 
-    socket.on('standup_submitted', (data: { memberId: string; status: string; time: string }) => {
-      const timeStr = data.time ? new Date(data.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null;
+    // Each of these changes what this page shows. The short wait turns a burst, such as
+    // a whole team submitting at 9:00, into a few requests instead of one per person.
+    const refresh = debounce(fetchDashboardState, 500);
+    ['presence_update', 'blocker_alert', 'summary_ready', 'member_joined', 'member_removed'].forEach(
+      (event) => socket.on(event, refresh)
+    );
 
-      setState((prev) => {
-        if (!prev) return prev;
-        const newMembers = prev.members.map((m) => {
-          if (m.id === data.memberId) {
-            return {
-              ...m,
-              status: (data.status === 'SUBMITTED' || data.status === 'PENDING_AI' 
-                ? 'submitted' 
-                : data.status.toLowerCase()) as SubmissionStatus,
-              time: timeStr,
-            };
-          }
-          return m;
-        });
-
-        const newSubmitted = newMembers.filter(m => hasSubmitted(m.status)).length;
-
-        return {
-          ...prev,
-          members: newMembers,
-          stats: {
-            ...prev.stats,
-            submitted: newSubmitted,
-          },
-        };
-      });
-    });
-
-    socket.on('blocker_detected', () => {
-      setState((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          stats: {
-            ...prev.stats,
-            activeBlockers: prev.stats.activeBlockers + 1,
-          },
-        };
-      });
-    });
-
-    socket.on('summary_generated', (data: { summary: string }) => {
-      setState((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          aiSummary: data.summary,
-        };
-      });
-    });
+    // The server hangs up when the access token runs out. This request renews the token,
+    // and the new token runs this effect again.
+    socket.on('token_expired', fetchDashboardState);
 
     return () => {
+      refresh.cancel();
       socket.disconnect();
     };
   }, [accessToken, activeWorkspaceId, fetchDashboardState]);
